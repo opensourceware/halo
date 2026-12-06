@@ -1,7 +1,7 @@
 # Distillation
 
 Distillation fits a student to a teacher's next-token distribution instead of to hard labels, which
-carries more signal per token than plain [SFT](sft.md). Halo has three variants. They differ in where
+carries more signal per token than plain [SFT](sft.md). Halo has four variants. They differ in where
 the teacher comes from and whether the data is fixed or generated live.
 
 | Variant | Teacher | Needs a second model | Needs a rollout server | `halo launch` |
@@ -9,6 +9,7 @@ the teacher comes from and whether the data is fixed or generated live.
 | Teacher distillation | a separate frozen model | yes | no | `teacher-distill` |
 | Self-distillation | the student, shown the answer | no | no | `self-distill` |
 | Online SDPG | the student, shown the answer | no | yes (vLLM) | `grpo/online --use_sdpg=true` |
+| Multi-teacher OPD | domain-routed frozen teachers | yes (1+) | no | `multi-teacher-opd` |
 
 Expert, tensor and expert-tensor parallelism apply to the student in all three; none takes context or
 pipeline parallelism. The MoE recipes are under `examples/distillation/gptoss/` and
@@ -65,6 +66,23 @@ SDPG adds a no-grad teacher forward on the longer hinted sequence. By default it
 and the teacher's logits alive until backward, so it runs out of memory at batch sizes where Online GRPO
 fits. Set `use_chunked_grpo_logprobs: true` and neither is built.
 
+## Multi-teacher on-policy distillation (MT-OPD)
+
+MT-OPD consolidates multiple domain-specialized frozen teachers into one student without offline exposure
+bias. Each prompt row carries a teacher key (`teacher_field`, default `teacher`) naming an entry in
+`teachers`. Every step, the student generates completions on-policy and each active teacher scores only
+its routed rows under `opd_loss` (`reverse_kl`, `jensen_shannon`, `forward_kl`, `unnormalized_kl`, or
+MiMo-style `sampled_reverse_kl`). All teachers must share the student's tokenizer; architectures and sizes
+may differ.
+
+```bash
+halo launch multi-teacher-opd \
+    examples/distillation/qwen3/mt-opd-qwen3-0.6b-math-search.yaml
+```
+
+Set `use_chunked_distillation_loss: true` to avoid `[tokens, vocab]` logits planes, and
+`offload_teachers_to_cpu: true` when several large teachers do not fit on GPU together.
+
 ## What to watch
 
 - **Teacher distillation:** `distillation_loss` should fall while `sft_loss` stays sane. An OOM on the
@@ -80,4 +98,5 @@ fits. Set `use_chunked_grpo_logprobs: true` and neither is built.
 Every knob, loss and refusal:
 [Teacher](../../agent-docs/training-methods/distillation/teacher-distillation.md) ↗ ·
 [Self](../../agent-docs/training-methods/distillation/self-distillation.md) ↗ ·
-[Online SDPG](../../agent-docs/training-methods/distillation/online-sdpg.md) ↗.
+[Online SDPG](../../agent-docs/training-methods/distillation/online-sdpg.md) ↗ ·
+[Multi-Teacher OPD](../../agent-docs/training-methods/distillation/multi-teacher-opd.md) ↗.

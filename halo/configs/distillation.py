@@ -1,4 +1,4 @@
-"""Distillation arguments: the SDPG term, the self- and teacher-distillation script arguments and config."""
+"""Distillation arguments: SDPG, self-, teacher-, and multi-teacher on-policy distillation configs."""
 
 from dataclasses import dataclass, field, fields
 from typing import Any, ClassVar, Literal, get_args
@@ -21,6 +21,7 @@ PRIVILEGED_HINT_TEMPLATE = "\n[Hint] The correct answer is: {answer}. Do NOT sta
 # term takes no jensen_shannon: that loss needs a β, and only the OPD term has one (sdpg_jsd_beta).
 ReferenceKLLoss = Literal["reverse_kl", "forward_kl", "unnormalized_kl"]
 SelfDistillationLoss = Literal[ReferenceKLLoss, "jensen_shannon"]
+MultiTeacherOPDLoss = Literal[SelfDistillationLoss, "sampled_reverse_kl"]
 # The teacher-distillation divergences whose definition takes no temperature, pinned the same way.
 TEMPERATURE_FREE_DISTILL_LOSSES = frozenset({"mse", "cosine_similarity"})
 # Top-k keeps the teacher's most likely tokens, so it only fits losses weighted by the teacher's probabilities.
@@ -347,3 +348,192 @@ class TeacherDistillationConfig(
             reject_non_default_args(f"Distillation under distill_loss={self.distill_loss}", self, "distill_topk")
         # A non-positive length is legal: it resolves to the student's context window at launch.
         require_int(owner, **present(max_length=self.max_length))
+
+
+@dataclass
+class MultiTeacherOPDScriptArguments(ConversationRenderArguments, CommonScriptArguments):
+    """Multi-teacher on-policy distillation script arguments: maps domain labels to frozen teacher checkpoints."""
+
+    PROJECT_NAME: ClassVar[str] = "multi-teacher-opd"
+
+    teachers: dict[str, str] = field(
+        default_factory=dict,
+        metadata={
+            "help": "Mapping of domain/teacher name to frozen teacher checkpoint path or Hub id "
+            "(e.g. {math: 'org/math-teacher', search: 'org/search-teacher'}). At least one entry is required."
+        },
+    )
+    teacher_revisions: dict[str, str] = field(
+        default_factory=dict,
+        metadata={
+            "help": "Optional per-teacher Hub revision pin, keyed by the names in teachers. Unset teachers use "
+            "each repo's default branch."
+        },
+    )
+    teacher_weights: dict[str, float] = field(
+        default_factory=dict,
+        metadata={
+            "help": "Optional positive per-teacher loss weights, keyed by the names in teachers (default 1.0 for "
+            "any teacher left out)."
+        },
+    )
+    prompt_field: str = field(
+        default="prompt",
+        metadata={"help": "Dataset column holding each row's prompt (a string or list of role/content message dicts)."},
+    )
+    teacher_field: str = field(
+        default="teacher",
+        metadata={"help": "Dataset column naming which key in teachers supervises each prompt row."},
+    )
+    max_prompt_length: int | None = field(
+        default=1024,
+        metadata={
+            "help": "Maximum tokenized generation-prompt length; rows over this length are dropped, not truncated. "
+            "Null leaves prompts un-filtered by length."
+        },
+    )
+
+    def _validate_fields(self) -> None:
+        super()._validate_fields()
+        owner = type(self).__name__
+        if not isinstance(self.teachers, dict) or not self.teachers:
+            raise ValueError(f"{owner}.teachers must be a non-empty mapping of teacher name to model path.")
+        for name, model_path in self.teachers.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"{owner}.teachers keys must be non-empty strings, got {name!r}.")
+            if not isinstance(model_path, str) or not model_path.strip():
+                raise ValueError(
+                    f"{owner}.teachers[{name!r}] must be a non-empty model path or Hub id, got {model_path!r}."
+                )
+        unknown_revisions = sorted(set(self.teacher_revisions) - set(self.teachers))
+        if unknown_revisions:
+            raise ValueError(
+                f"{owner}.teacher_revisions names unknown teacher(s) {unknown_revisions}; "
+                f"configured teachers are {sorted(self.teachers)}."
+            )
+        unknown_weights = sorted(set(self.teacher_weights) - set(self.teachers))
+        if unknown_weights:
+            raise ValueError(
+                f"{owner}.teacher_weights names unknown teacher(s) {unknown_weights}; "
+                f"configured teachers are {sorted(self.teachers)}."
+            )
+        for name, weight in self.teacher_weights.items():
+            require_finite(owner, gt=0, **{f"teacher_weights[{name!r}]": weight})
+        if not isinstance(self.prompt_field, str) or not self.prompt_field.strip():
+            raise ValueError(f"{owner}.prompt_field must be a non-empty column name, got {self.prompt_field!r}.")
+        if not isinstance(self.teacher_field, str) or not self.teacher_field.strip():
+            raise ValueError(f"{owner}.teacher_field must be a non-empty column name, got {self.teacher_field!r}.")
+        require_int(owner, ge=1, **present(max_prompt_length=self.max_prompt_length))
+
+
+@dataclass
+class MultiTeacherOPDConfig(
+    DatasetNumProcArguments, ChunkedDistillationArguments, ValidatedConfig, TrainingArguments
+):
+    """Training configuration for :class:`~halo.trainers.distillation.multi_teacher_opd.DistributedMultiTeacherOPDTrainer`."""
+
+    opd_loss: MultiTeacherOPDLoss = field(
+        default="reverse_kl",
+        metadata={
+            "help": "On-policy distillation objective: 'reverse_kl' (exact full-vocab reverse KL), "
+            "'forward_kl', 'unnormalized_kl' (Schulman k3), 'jensen_shannon' (generalized JSD at opd_jsd_beta), "
+            "or 'sampled_reverse_kl' (MiMo-style token-level reverse-KL policy-gradient surrogate)."
+        },
+    )
+    opd_temperature: float = field(
+        default=1.0,
+        metadata={"help": "Softmax temperature for the OPD loss (finite, > 0)."},
+    )
+    opd_jsd_beta: float = field(
+        default=0.5,
+        metadata={
+            "help": "Generalized-JSD β in [0, 1] for opd_loss: jensen_shannon. 0 = forward KL, 1 = reverse KL, "
+            "0.5 = symmetric JSD. Refused off its default under any other opd_loss."
+        },
+    )
+    opd_advantage_clip: float | None = field(
+        default=None,
+        metadata={
+            "help": "Optional symmetric clip bound (> 0) on the detached per-token advantage "
+            "log pi_T(y_t) - log pi_S(y_t) for opd_loss: sampled_reverse_kl. Refused under any other opd_loss."
+        },
+    )
+    opd_exclude_eos: bool = field(
+        default=False,
+        metadata={"help": "Exclude the terminating EOS/stop token from the OPD loss mask."},
+    )
+    max_completion_length: int = field(
+        default=512,
+        metadata={"help": "Maximum number of new tokens sampled on-policy per prompt (>= 1)."},
+    )
+    num_generations: int = field(
+        default=1,
+        metadata={"help": "Number of on-policy completions sampled per prompt in each batch (>= 1)."},
+    )
+    generation_do_sample: bool = field(
+        default=True,
+        metadata={"help": "Sample completions stochastically on-policy (True) or decode greedily (False)."},
+    )
+    generation_temperature: float = field(
+        default=1.0,
+        metadata={
+            "help": "Sampling temperature during on-policy rollout generation (finite, > 0). "
+            "Refused off its default when generation_do_sample is false."
+        },
+    )
+    generation_top_p: float = field(
+        default=1.0,
+        metadata={
+            "help": "Nucleus sampling top_p in (0, 1] during on-policy rollout generation. "
+            "Refused off its default when generation_do_sample is false."
+        },
+    )
+    generation_top_k: int | None = field(
+        default=None,
+        metadata={
+            "help": "Optional top-k sampling bound (>= 1) during on-policy rollout generation. "
+            "Refused when generation_do_sample is false."
+        },
+    )
+    offload_teachers_to_cpu: bool = field(
+        default=False,
+        metadata={
+            "help": "Keep frozen teacher weights on CPU and stream each active teacher to the student's device "
+            "only while scoring its rows in a micro-batch."
+        },
+    )
+    rollout_log_interval: int = field(
+        default=0,
+        metadata={"help": "When > 0, log one sample rollout snippet per micro-batch every N optimizer steps on rank 0."},
+    )
+
+    def _validate_fields(self) -> None:
+        super()._validate_fields()
+        owner = type(self).__name__
+        if self.opd_loss not in get_args(MultiTeacherOPDLoss):
+            raise ValueError(f"{owner}.opd_loss must be one of {get_args(MultiTeacherOPDLoss)}, got {self.opd_loss!r}.")
+        require_finite(owner, gt=0, opd_temperature=self.opd_temperature)
+        require_finite(owner, ge=0, le=1, opd_jsd_beta=self.opd_jsd_beta)
+        if self.opd_loss != "jensen_shannon":
+            reject_non_default_args(f"Multi-teacher OPD under opd_loss={self.opd_loss}", self, "opd_jsd_beta")
+        require_finite(owner, gt=0, **present(opd_advantage_clip=self.opd_advantage_clip))
+        if self.opd_loss != "sampled_reverse_kl":
+            reject_non_default_args(f"Multi-teacher OPD under opd_loss={self.opd_loss}", self, "opd_advantage_clip")
+        require_int(
+            owner,
+            ge=1,
+            max_completion_length=self.max_completion_length,
+            num_generations=self.num_generations,
+        )
+        require_int(owner, ge=0, rollout_log_interval=self.rollout_log_interval)
+        require_finite(owner, gt=0, generation_temperature=self.generation_temperature)
+        require_finite(owner, gt=0, le=1, generation_top_p=self.generation_top_p)
+        require_int(owner, ge=1, **present(generation_top_k=self.generation_top_k))
+        if not self.generation_do_sample:
+            reject_non_default_args(
+                "Multi-teacher OPD with generation_do_sample off",
+                self,
+                "generation_temperature",
+                "generation_top_p",
+                "generation_top_k",
+            )

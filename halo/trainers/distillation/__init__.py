@@ -1,1 +1,1 @@
-"""Knowledge-distillation trainers: teacher (off-policy), self (offline SDPG) and SDPG (on-policy)."""
+"""Knowledge-distillation trainers: teacher (off-policy), self (offline SDPG), SDPG and multi-teacher OPD."""

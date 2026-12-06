@@ -1,0 +1,58 @@
+# Multi-teacher on-policy distillation (MT-OPD): Qwen3-0.6B student distilled on-policy from
+# two 4B domain specialists (Mathematical & General Reasoning + Web Search & Tool-Use Agents).
+# Launch:
+#   halo launch multi-teacher-opd examples/distillation/qwen3/mt-opd-qwen3-0.6b-math-search.yaml
+
+# --- Student & Teachers ---
+model_name_or_path: Qwen/Qwen3-0.6B
+teachers:
+  math: Qwen/Qwen3-4B-Thinking-2507
+  search_tool: orbit-ai/searchr1-repro-4b
+teacher_weights:
+  math: 1.5
+  search_tool: 1.0
+
+# --- Dataset (prompts tagged with teacher column: "math" | "search_tool") ---
+dataset: /path/to/mt-opd-prompts.jsonl
+prompt_field: prompt
+teacher_field: teacher
+max_prompt_length: 512
+
+# --- MT-OPD Objective & On-Policy Rollouts ---
+opd_loss: reverse_kl
+opd_temperature: 1.0
+max_completion_length: 256
+num_generations: 1
+generation_do_sample: true
+generation_temperature: 0.8
+generation_top_p: 0.95
+use_chunked_distillation_loss: true
+offload_teachers_to_cpu: false
+rollout_log_interval: 5
+
+# --- LoRA / Optimization ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+learning_rate: 5.0e-5
+lr_scheduler_type: cosine
+warmup_steps: 4
+max_grad_norm: 1.0
+per_device_train_batch_size: 4
+gradient_accumulation_steps: 2
+max_steps: 40
+bf16: true
+gradient_checkpointing: true
+logging_steps: 1
+save_strategy: "no"
+output_dir: /tmp/mt-opd-qwen3-0.6b
+report_to: none
