@@ -1,0 +1,12 @@
+# Use Halo's two pinned stacks on disjoint devices of one worker. Keep the
+# server's Python modules, worker executable and NCCL shim out of the trainer.
+ARG SERVER_IMAGE
+ARG TRAIN_IMAGE
+FROM ${SERVER_IMAGE} AS rollout
+FROM ${TRAIN_IMAGE}
+RUN python3 -c "import sys,venv; assert sys.version_info[:2] == (3,12); venv.EnvBuilder(with_pip=False).create('/opt/rollout')"
+COPY --from=rollout /usr/local/lib/python3.12/dist-packages/ /opt/rollout/lib/python3.12/site-packages/
+COPY --from=rollout /opt/vllm_patches/ /opt/vllm_patches/
+COPY --from=rollout /opt/nccl_compat/ /opt/nccl_compat/
+RUN cd /tmp && PYTHONPATH=/opt/vllm_patches:/opt/nccl_compat /opt/rollout/bin/python -c "import torch, vllm; from vllm.entrypoints.openai import api_server" && test -f /opt/rollout/lib/python3.12/site-packages/nvidia/nccl/lib/libnccl.so.2
+ENTRYPOINT []
