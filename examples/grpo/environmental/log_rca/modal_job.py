@@ -1,6 +1,7 @@
 """Modal entrypoints for Track 1 (Logs + Code) editable-context GRPO."""
 
 import sys
+import tempfile
 from pathlib import Path
 from uuid import uuid4
 
@@ -11,7 +12,17 @@ HERE = Path(__file__).resolve().parent
 OPENRESEARCHER_DIR = HERE.parent / "openresearcher"
 ROOT = HERE.parents[3]
 REGISTRY = "public.ecr.aws/whitecircle/halo"
-SMOKE_SECONDS = 1500
+SMOKE_SECONDS = 2400
+
+
+def _render_dockerfile(server_image: str, train_image: str) -> str:
+    template = (OPENRESEARCHER_DIR / "Dockerfile.modal").read_text(encoding="utf-8")
+    rendered_lines = []
+    for line in template.splitlines():
+        if line.startswith("ARG SERVER_IMAGE") or line.startswith("ARG TRAIN_IMAGE"):
+            continue
+        rendered_lines.append(line.replace("${SERVER_IMAGE}", server_image).replace("${TRAIN_IMAGE}", train_image))
+    return "\n".join(rendered_lines) + "\n"
 
 
 def launch(family: str, mode: str, seconds: int, context_mode: str = "rewrite_context") -> None:
@@ -20,42 +31,46 @@ def launch(family: str, mode: str, seconds: int, context_mode: str = "rewrite_co
     inkling = family == "inkling"
     training = "blackwell" if inkling else "hopper"
     serving = "0.1.dev25249" if inkling else "0.32.0"
-    image = modal.Image.from_dockerfile(
-        OPENRESEARCHER_DIR / "Dockerfile.modal",
-        context_dir=OPENRESEARCHER_DIR,
-        ignore=["**"],
-        build_args={"SERVER_IMAGE": f"{REGISTRY}:vllm-{serving}-1.3.0", "TRAIN_IMAGE": f"{REGISTRY}:{training}-1.3.0"},
-    )
-    for directory in ("halo", "scripts", "examples/grpo/environmental", "tests"):
-        image = image.add_local_dir(
-            ROOT / directory, f"/workspace/{directory}", ignore=["**/__pycache__/**", "**/*.pyc"]
-        )
+    server_image = f"{REGISTRY}:vllm-{serving}-1.3.0"
+    train_image = f"{REGISTRY}:{training}-1.3.0"
     volume = modal.Volume.from_name("halo-log-rca-runs", create_if_missing=True)
     run_id = f"{mode}-{family}-{context_mode}-{uuid4().hex[:10]}"
     sys.stdout.write(f"Volume halo-log-rca-runs, directory /{run_id}\n")
-    sandbox = modal.Sandbox.create(
-        "bash",
-        "-o",
-        "pipefail",
-        "-c",
-        'python -u -m examples.grpo.environmental.log_rca.job "$1" "$2" "/results/$3" "$4" '
-        '2>&1 | tee "/results/$3.log"',
-        "halo",
-        family,
-        mode,
-        run_id,
-        context_mode,
-        app=app,
-        image=image,
-        gpu="B300:4" if inkling else "H100:2",
-        cpu=(4, 16 if inkling else 8),
-        memory=(65536, 384 * 1024 if inkling else 128 * 1024),
-        volumes={"/results": volume},
-        workdir="/workspace",
-        env={"PYTHONPATH": "/workspace", "PYTHONUNBUFFERED": "1"},
-        timeout=seconds,
-        tags={"run": run_id, "mode": mode, "context_mode": context_mode},
-    )
+    with tempfile.TemporaryDirectory(prefix="halo_modal_df_") as tmp_dir:
+        dockerfile_path = Path(tmp_dir) / "Dockerfile.modal"
+        dockerfile_path.write_text(_render_dockerfile(server_image, train_image), encoding="utf-8")
+        image = modal.Image.from_dockerfile(
+            dockerfile_path,
+            context_dir=OPENRESEARCHER_DIR,
+            ignore=["**"],
+        )
+        for directory in ("halo", "scripts", "examples/grpo/environmental", "tests"):
+            image = image.add_local_dir(
+                ROOT / directory, f"/workspace/{directory}", ignore=["**/__pycache__/**", "**/*.pyc"]
+            )
+        sandbox = modal.Sandbox.create(
+            "bash",
+            "-o",
+            "pipefail",
+            "-c",
+            'python -u -m examples.grpo.environmental.log_rca.job "$1" "$2" "/results/$3" "$4" '
+            '2>&1 | tee "/results/$3.log"',
+            "halo",
+            family,
+            mode,
+            run_id,
+            context_mode,
+            app=app,
+            image=image,
+            gpu="B300:4" if inkling else "H100:2",
+            cpu=(4, 16 if inkling else 8),
+            memory=(131072, 384 * 1024 if inkling else 262144),
+            volumes={"/results": volume},
+            workdir="/workspace",
+            env={"PYTHONPATH": "/workspace", "PYTHONUNBUFFERED": "1", "HF_HOME": "/results/hf_cache"},
+            timeout=seconds,
+            tags={"run": run_id, "mode": mode, "context_mode": context_mode},
+        )
     sys.stdout.write(f"Sandbox {sandbox.object_id}\n")
     sys.stdout.flush()
     try:

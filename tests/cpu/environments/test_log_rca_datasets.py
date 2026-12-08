@@ -240,21 +240,51 @@ def test_synthetic_log_cases_match_ground_truth_by_independent_reparse(tmp_path)
     rows = build_synthetic_log_cases(tmp_path / "cases", 6, seed=7, lines_per_case=300, split_tag="syn")
     assert {r["task_kind"] for r in rows} == {"rca_single", "ci_log", "log_query"}
 
-    # Independently re-parse every log_query case from disk to verify ground-truth accuracy.
+    # Independently re-parse every log_query case across all 3 staged files to verify ground-truth accuracy.
     for row in rows:
+        case_dir = tmp_path / "cases" / row["case_id"]
+        if row["task_kind"] == "rca_single":
+            assert {p.name for p in case_dir.iterdir()} == {
+                "topology.json",
+                "traces.jsonl",
+                "service_logs.jsonl",
+                "metrics.csv",
+            }
+            continue
         if row["task_kind"] != "log_query":
             continue
-        status_match = re.search(r"HTTP (\d{3})", row["question"])
+        status_match = re.search(r"status=(\d{3})", row["question"])
         assert status_match is not None
         target_status = int(status_match.group(1))
+
+        prod_services: set[str] = set()
+        for line in (case_dir / "service_map.csv").read_text().splitlines()[1:]:
+            svc, _team, _tier, env = line.split(",")
+            if env == "prod":
+                prod_services.add(svc)
+
+        latest_deploy: dict[str, int] = {}
+        for line in (case_dir / "deployments.jsonl").read_text().splitlines():
+            rec = json.loads(line)
+            if rec["status"] == "succeeded":
+                latest_deploy[rec["service"]] = max(latest_deploy.get(rec["service"], -1), int(rec["deploy_ts"]))
+
         counts: Counter[str] = Counter()
         first_ts = None
-        for line in (tmp_path / "cases" / row["case_id"] / "access.log").read_text().splitlines():
+        for line in (case_dir / "access.log").read_text().splitlines():
             fields = dict(part.split("=", 1) for part in line.split())
-            if int(fields["status"]) == target_status:
-                counts[fields["service"]] += 1
+            svc = fields["service"]
+            ts = int(fields["ts"])
+            if (
+                int(fields["status"]) == target_status
+                and svc in prod_services
+                and fields["canary"] == "false"
+                and fields["endpoint"] not in {"/health", "/metrics"}
+                and ts >= latest_deploy[svc]
+            ):
+                counts[svc] += 1
                 if first_ts is None:
-                    first_ts = int(fields["ts"])
+                    first_ts = ts
         top_svc, top_count = counts.most_common(1)[0]
         expected = json.loads(row["answer"])["expected"]
         assert expected == {"top_service": top_svc, "error_count": top_count, "first_ts": first_ts}

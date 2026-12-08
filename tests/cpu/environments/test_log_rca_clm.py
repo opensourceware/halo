@@ -78,7 +78,8 @@ def play_log_episode(tmp_path, *, capture: bool):
     assert metrics["episode/context_edits"] == 1.0
     assert metrics["episode/python_calls"] == 1.0
     assert metrics["outcome/exact_match"] == 1.0
-    assert metrics["episode/post_edit_captures"] == (2.0 if capture else 0.0)
+    # Turn 3 (refused rewrite_context) is untrainable, so only turn 4 is a trainable post-edit capture.
+    assert metrics["episode/post_edit_captures"] == (1.0 if capture else 0.0)
     assert env.rollout_metrics(sibling)["episode/context_edits"] == 0.0
     assert any("CANARY_LOG_EVIDENCE_COUNT" in m.content for m in traj.messages)
     env.cleanup(ids)
@@ -117,10 +118,11 @@ def test_log_rca_security_read_only_secret_sanitization_and_truncation(tmp_path,
     step = env.step(ids, [""], [tool_call("inspect_file", path="../secret.txt")])[0]
     assert "escapes" in step.observation[-1]["content"].lower()
 
-    # 2. Subprocess must not inherit host secrets and must not overwrite read-only incident files.
+    # 2. Subprocess must not inherit host secrets, can read via cwd or ./incident, and cannot overwrite read-only files.
     probe = (
         "import os\n"
         "print('LEAK=' + str(os.environ.get('TOP_SECRET_API_KEY')))\n"
+        "assert open('raw.log').readline() == open('incident/raw.log').readline()\n"
         "try:\n"
         "    open('incident/raw.log', 'w').write('corrupted')\n"
         "    print('WROTE')\n"
@@ -144,6 +146,11 @@ def test_log_rca_security_read_only_secret_sanitization_and_truncation(tmp_path,
     # 5. Unsupported context_mode must fail loudly.
     with pytest.raises(ValueError, match="Unsupported context_mode"):
         LogRCAEnvironment(str(cases_dir), context_mode="unknown_mode")
+
+    # 6. Empty/cut-off assistant turns must never render as empty content without tool_calls (Mistral template 400).
+    cut_step = env.step(ids, [""], [{"finish_reason": "length", "token_ids": [9], "token_logprobs": [-0.5]}])[0]
+    assistants = [m for m in cut_step.observation if m["role"] == "assistant"]
+    assert all(m.get("content") or m.get("tool_calls") for m in assistants)
 
     env.cleanup(ids)
 

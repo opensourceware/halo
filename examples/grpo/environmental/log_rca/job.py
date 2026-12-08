@@ -35,7 +35,6 @@ def make_config(family: str, model: str, run: Path, smoke: bool, context_mode: s
     else:
         config = {
             "use_liger_kernel": False,
-            "assistant_message_template": "[/INST]",
             "use_peft": True,
             "lora_r": 8,
             "lora_alpha": 16,
@@ -44,19 +43,22 @@ def make_config(family: str, model: str, run: Path, smoke: bool, context_mode: s
                 r".*language_model\.layers\.\d+\."
                 r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
             ),
-            "gradient_checkpointing_kwargs": {"use_reentrant": False},
+            "gradient_checkpointing_kwargs": {"use_reentrant": False, "offload": True},
             "use_chunked_grpo_logprobs": True,
+            "loss_forward_importance_weights": True,
+            "max_train_row_tokens": 8192,
         }
+    config.pop("test_size", None)
     config.update(
         model_name_or_path=model,
         dataset=[str(run / "data/train.jsonl")],
         prompt_field="question",
         answer_field="answer",
         context_fields=["case_id", "task_kind"],
-        test_size=0.0,
         max_prompt_length=1024,
         environment_type="log_rca_clm",
-        max_turns=8 if smoke else 24,
+        # OpenRCA rca_agent uses max_step=25 x max_turn=5 (up to 125 turns); OpenResearcher p95-p99 tail is 100+.
+        max_turns=100,
         environment_kwargs={
             "cases_dir": str(run / "data/cases"),
             "context_mode": context_mode,
@@ -66,10 +68,11 @@ def make_config(family: str, model: str, run: Path, smoke: bool, context_mode: s
             "tool_error_penalty": 0.0,
         },
         train_on_sampled_tokens=True,
-        rollout_max_tokens=384 if smoke else 768,
-        rollout_temperature=1.0,
-        rollout_top_p=1.0,
-        rollout_actor_budget=2,
+        rollout_max_tokens=768,
+        rollout_max_episode_tokens=28672 if family == "ministral" else 12288,
+        rollout_temperature=0.7,
+        rollout_top_p=0.95,
+        rollout_actor_budget=4,
         max_concurrent_rollouts=4,
         enable_prefetch=False,
         per_device_train_batch_size=1,
@@ -85,8 +88,8 @@ def make_config(family: str, model: str, run: Path, smoke: bool, context_mode: s
         logging_steps=1,
         logging_first_step=True,
         output_dir=str(run / "training"),
-        save_steps=2 if smoke else 50,
-        save_total_limit=1,
+        save_steps=2 if smoke else 10,
+        save_total_limit=2,
         save_only_model=smoke,
         save_completions=True,
         report_to="none",
@@ -160,7 +163,7 @@ def main(family: str, mode: str, run: Path, context_mode: str = "rewrite_context
     with (
         (run / "vllm.log").open("w") as log,
         subprocess.Popen(
-            server_args(family, model, smoke), cwd="/tmp", env=server_env, stdout=log, stderr=subprocess.STDOUT
+            server_args(family, model, False), cwd="/tmp", env=server_env, stdout=log, stderr=subprocess.STDOUT
         ) as server,
     ):
         try:
@@ -185,7 +188,11 @@ def main(family: str, mode: str, run: Path, context_mode: str = "rewrite_context
                     str(recipe),
                 ],
                 check=True,
-                env=dict(shared, CUDA_VISIBLE_DEVICES=",".join(devices[:ntrain])),
+                env=dict(
+                    shared,
+                    CUDA_VISIBLE_DEVICES=",".join(devices[:ntrain]),
+                    PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
+                ),
             )
         finally:
             server.terminate()

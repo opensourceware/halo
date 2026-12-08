@@ -1,8 +1,11 @@
 """Editable-context GRPO environment for large-scale log parsing, observability RCA, and CI/CD forensics."""
 
 import json
+import math
 import os
+import pwd
 import re
+import resource
 import shutil
 import signal
 import subprocess
@@ -25,15 +28,18 @@ SUPPORTED_CONTEXT_MODES = ("rewrite_context",)
 DEFAULT_MAX_CONTEXT_CHARS = 2400
 DEFAULT_MAX_TOOL_OUTPUT_CHARS = 3200
 DEFAULT_PYTHON_TIMEOUT = 15.0
+DEFAULT_PYTHON_FSIZE_BYTES = 64 * 1024 * 1024
 
 SYSTEM = (
     "You are an SRE and log-forensics engineer investigating a large telemetry or CI/CD incident. "
-    "Incident files live in the read-only directory './incident' (also available via os.environ['INCIDENT_DIR']). "
-    "Files may be megabytes in size and will be truncated if printed raw — use run_python, search_logs, "
-    "inspect_file, and list_files to aggregate, filter, and verify hypotheses programmatically. "
+    "Read-only incident files are available directly in your working directory (for example, 'metrics.csv') "
+    "as well as under './incident' (os.environ['INCIDENT_DIR']). "
+    "Files may be megabytes in size and will be truncated if printed raw — use run_python (calling print(...) "
+    "to output results), search_logs, inspect_file, and list_files to aggregate, filter, and verify hypotheses. "
     "Use rewrite_context to preserve compact working notes (confirmed timestamps, service metrics, schemas, "
     "and hypotheses) and discard verbose earlier tool outputs. After rewriting, you see only the original task, "
-    "your notes, and subsequent turns. When finished, reply with the requested final JSON answer alone."
+    "your notes, and subsequent turns; do not re-run checks already confirmed in your notes. "
+    "Once you have confirmed the root cause, reply immediately with the requested final JSON answer alone."
 )
 
 
@@ -71,7 +77,24 @@ def _sanitized_subprocess_env(scratch_dir: Path, incident_dir: Path) -> dict[str
         "INCIDENT_DIR": str(incident_dir),
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
     }
+
+
+def _unprivileged_ids() -> tuple[int, int] | None:
+    """When running as root inside a container, return ``nobody`` uid/gid so child scripts cannot bypass 0444."""
+    if os.geteuid() != 0:
+        return None
+    entry = pwd.getpwnam("nobody")
+    return entry.pw_uid, entry.pw_gid
+
+
+def _apply_child_rlimits(timeout: float) -> None:
+    cpu_seconds = max(1, math.ceil(timeout) + 1)
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (DEFAULT_PYTHON_FSIZE_BYTES, DEFAULT_PYTHON_FSIZE_BYTES))
 
 
 def _run_python_subprocess(
@@ -82,17 +105,23 @@ def _run_python_subprocess(
     timeout: float,
     max_output_chars: int,
 ) -> str:
-    script = scratch_dir / "_query.py"
+    script = scratch_dir / ".halo_query.py"
     script.write_text(code, encoding="utf-8")
-    proc = subprocess.Popen(
-        [sys.executable, str(script)],
-        cwd=str(scratch_dir),
-        env=_sanitized_subprocess_env(scratch_dir, incident_dir),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
+    os.chmod(script, 0o644)
+    drop_ids = _unprivileged_ids()
+    popen_kwargs: dict = {
+        "cwd": str(scratch_dir),
+        "env": _sanitized_subprocess_env(scratch_dir, incident_dir),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "start_new_session": True,
+        "preexec_fn": lambda: _apply_child_rlimits(timeout),
+    }
+    if drop_ids is not None:
+        popen_kwargs["user"] = drop_ids[0]
+        popen_kwargs["group"] = drop_ids[1]
+    proc = subprocess.Popen([sys.executable, str(script)], **popen_kwargs)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -190,7 +219,10 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
 
         system = SYSTEM
         if prompt_for_edit:
-            system += " For this diagnostic, inspect the incident, save a note with rewrite_context, then answer."
+            system += (
+                " For this diagnostic, inspect the incident, save concise notes with rewrite_context once, "
+                "and once Your working notes already contain the answer respond directly with the final JSON."
+            )
         super().__init__(tool_registry=tools, system_prompt=system, max_tool_calls_per_turn=1, **kwargs)
 
     def _incident_dir_for(self, trajectory: Trajectory) -> Path:
@@ -212,14 +244,9 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
         existing = self._scratch_dirs.get(key)
         if existing is not None and existing.is_dir():
             return existing
-        scratch_root = self.cases_dir.parent / ".scratch"
-        try:
-            scratch_root.mkdir(parents=True, exist_ok=True)
-            scratch = Path(tempfile.mkdtemp(prefix="halo_log_rca_", dir=str(scratch_root)))
-        except OSError:
-            scratch = Path(tempfile.mkdtemp(prefix="halo_log_rca_"))
+        scratch = Path(tempfile.mkdtemp(prefix="halo_log_rca_"))
         local_incident = scratch / "incident"
-        local_incident.mkdir()
+        local_incident.mkdir(mode=0o755)
         for src in sorted(incident_dir.iterdir()):
             if not src.is_file():
                 continue
@@ -229,6 +256,13 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
             except OSError:
                 shutil.copy2(src, dst)
             os.chmod(dst, 0o444)
+            # Also link at scratch root so both open('metrics.csv') and open('incident/metrics.csv') work.
+            os.symlink(dst, scratch / src.name)
+        drop_ids = _unprivileged_ids()
+        if drop_ids is not None:
+            os.chown(scratch, drop_ids[0], drop_ids[1])
+            os.chmod(scratch, 0o700)
+            os.chmod(local_incident, 0o555)
         self._scratch_dirs[key] = scratch
         return scratch
 
@@ -323,7 +357,12 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
                 current = replace(question, content=f"{question.content}\n\nYour working notes:\n{notes}")
                 messages = [*messages[:original], current, *messages[index + 1 :]]
                 break
-        return super().observation_view(messages)
+        view = super().observation_view(messages)
+        # Mistral's chat template rejects an assistant turn with empty content and no tool_calls (e.g. a cut-off turn).
+        return [
+            replace(m, content="(empty)") if m.role == "assistant" and not m.content and not m.tool_calls else m
+            for m in view
+        ]
 
     def _grade_episode(self, trajectory: Trajectory, context: dict | None = None) -> EpisodeGrade:
         if not trajectory.info.get(COMPLETED_KEY):
