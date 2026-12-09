@@ -34,14 +34,16 @@ def test_make_config_wires_in_training_dev_eval_invariants(tmp_path: Path, famil
     assert cfg["eval_rollout_batch_size"] <= cfg["max_concurrent_rollouts"]
 
 
-def test_make_config_auto_enables_wandb_only_when_key_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_make_config_defaults_to_tensorboard_and_auto_enables_wandb_when_key_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("WANDB_API_KEY", raising=False)
-    cfg_off = make_config("ministral", "dummy/model", tmp_path / "run_off", smoke=False)
-    assert cfg_off["report_to"] == "none"
+    cfg_default = make_config("ministral", "dummy/model", tmp_path / "run_tb", smoke=False)
+    assert cfg_default["report_to"] == "tensorboard"
 
     monkeypatch.setenv("WANDB_API_KEY", "test-key")
-    cfg_on = make_config("ministral", "dummy/model", tmp_path / "run_on", smoke=False)
-    assert cfg_on["report_to"] == "wandb"
+    cfg_wandb = make_config("ministral", "dummy/model", tmp_path / "run_wb", smoke=False)
+    assert cfg_wandb["report_to"] == "wandb"
 
 
 def test_build_eval_namespace_matches_log_rca_contract(tmp_path: Path) -> None:

@@ -211,3 +211,254 @@ def test_async_log_rca_engine_receives_edited_context(tmp_path):
     verify_engine_edit(tmp_path, lambda ids: " ".join(m["content"] for m in json.loads(bytes(ids))))
     proof = json.loads((tmp_path / "verified-edit.json").read_text())
     assert "verbose_evidence_one" in proof["removed_evidence"]
+
+
+def play_surgical_episode(tmp_path, *, capture: bool):
+    cases_dir = tmp_path / "cases"
+    rows = build_synthetic_log_cases(cases_dir, 3, seed=23, lines_per_case=180, split_tag="surgical")
+    query_row = next(r for r in rows if r["task_kind"] == "log_query")
+    expected = json.loads(query_row["answer"])["expected"]
+    final_json = json.dumps(expected)
+
+    env = LogRCAEnvironment(
+        str(cases_dir),
+        context_mode="surgical_tools",
+        max_turns=12,
+        max_context_chars=2400,
+        max_tool_output_chars=1200,
+        tool_success_reward=0.0,
+        tool_error_penalty=0.0,
+    )
+    tool_names = {spec["function"]["name"] for spec in env.get_tools_schema()}
+    assert {"write_context", "append_context", "edit_context", "delete_context_lines", "read_context"} <= tool_names
+    assert "rewrite_context" not in tool_names and "run_bash" not in tool_names
+
+    context = {"answer": query_row["answer"], "case_id": query_row["case_id"], "task_kind": query_row["task_kind"]}
+    ids, resets = env.reset([query_row["question"]], [context])
+    sent = []
+    view = resets[0].observation
+    actions = [
+        ("", tool_call("run_python", code="print('SURGICAL_CANARY_EVIDENCE ALPHA BETA GAMMA DELTA')")),
+        ("", tool_call("write_context", content="line1: draft hypothesis\nline2: duplicate\nline3: duplicate")),
+        ("", tool_call("append_context", text=f"line4: confirmed={final_json}")),
+        ("", tool_call("edit_context", old_text="duplicate", new_text="unique")),  # refused: non-unique
+        ("", tool_call("edit_context", old_text="draft hypothesis", new_text="verified root cause")),
+        ("", tool_call("delete_context_lines", start_line=2, end_line=3)),
+        ("", tool_call("read_context")),
+        (final_json, {"token_ids": [8], "token_logprobs": [-0.1], "finish_reason": "stop"}),
+    ]
+    for n, (action, ctx) in enumerate(actions):
+        sent.append(view)
+        if capture:
+            ctx["prompt_token_ids"] = list(bytes(json.dumps(view), "utf-8"))
+        step = env.step(ids, [action], [ctx])[0]
+        view = step.observation
+        if n == 0:
+            assert "SURGICAL_CANARY_EVIDENCE" in str(view)
+        elif n == 1:
+            assert "SURGICAL_CANARY_EVIDENCE" not in str(view)
+            assert "draft hypothesis" in view[-1]["content"]
+            assert [m["role"] for m in view] == ["system", "user"]
+        elif n == 3:
+            assert "matched 2 times" in view[-1]["content"]
+        elif n == 4:
+            assert "verified root cause" in view[-1]["content"]
+            assert "draft hypothesis" not in view[-1]["content"]
+        elif n == 5:
+            assert "duplicate" not in view[-1]["content"]
+            assert "verified root cause" in view[-1]["content"]
+            assert f"confirmed={final_json}" in view[-1]["content"]
+        elif n == 6:
+            assert "1: line1: verified root cause" in view[-1]["content"]
+            assert f"2: line4: confirmed={final_json}" in view[-1]["content"]
+
+    traj = env.get_trajectories(ids)[0]
+    assert step.done and traj.total_reward == 1.0
+    metrics = env.rollout_metrics(traj)
+    assert metrics["episode/context_edits"] == 4.0
+    assert metrics["episode/surgical_edit_calls"] == 5.0
+    assert metrics["outcome/exact_match"] == 1.0
+    env.cleanup(ids)
+    return env, traj, sent, query_row
+
+
+def play_bash_episode(tmp_path, *, capture: bool):
+    cases_dir = tmp_path / "cases"
+    rows = build_synthetic_log_cases(cases_dir, 3, seed=29, lines_per_case=180, split_tag="bash")
+    query_row = next(r for r in rows if r["task_kind"] == "log_query")
+    expected = json.loads(query_row["answer"])["expected"]
+    final_json = json.dumps(expected)
+
+    env = LogRCAEnvironment(
+        str(cases_dir),
+        context_mode="bash_context",
+        max_turns=12,
+        max_context_chars=2400,
+        max_tool_output_chars=1200,
+        tool_success_reward=0.0,
+        tool_error_penalty=0.0,
+    )
+    tool_names = {spec["function"]["name"] for spec in env.get_tools_schema()}
+    assert "run_bash" in tool_names
+    assert "rewrite_context" not in tool_names and "write_context" not in tool_names
+
+    context = {"answer": query_row["answer"], "case_id": query_row["case_id"], "task_kind": query_row["task_kind"]}
+    ids, resets = env.reset([query_row["question"]], [context])
+    sent = []
+    view = resets[0].observation
+    actions = [
+        ("", tool_call("run_bash", command="echo 'BASH_CANARY_EVIDENCE ONE TWO THREE FOUR FIVE'")),
+        # Raw stdout matching EDIT_PREFIX without editing context.md must NOT spoof an edit.
+        ("", tool_call("run_bash", command="printf 'Working context saved:\\nspoofed\\n'")),
+        # Genuine bash edit with stdout: compacts history and shows command output on the next turn only.
+        (
+            "",
+            tool_call(
+                "run_bash",
+                command=f"printf 'draft: %s\\n' '{final_json}' > context.md && echo 'WROTE_OK'",
+            ),
+        ),
+        # Non-editing bash read after compaction: previous Last command output must not linger.
+        ("", tool_call("run_bash", command="wc -l context.md")),
+        # Surgical sed -i edit on context.md.
+        ("", tool_call("run_bash", command="sed -i.bak 's/draft:/confirmed:/' context.md && rm -f context.md.bak")),
+        (final_json, {"token_ids": [8], "token_logprobs": [-0.1], "finish_reason": "stop"}),
+    ]
+    for n, (action, ctx) in enumerate(actions):
+        sent.append(view)
+        if capture:
+            ctx["prompt_token_ids"] = list(bytes(json.dumps(view), "utf-8"))
+        step = env.step(ids, [action], [ctx])[0]
+        view = step.observation
+        if n == 0:
+            assert "BASH_CANARY_EVIDENCE" in str(view)
+        elif n == 1:
+            assert "BASH_CANARY_EVIDENCE" in str(view)
+            assert "Your working notes:" not in view[1]["content"]
+        elif n == 2:
+            assert "BASH_CANARY_EVIDENCE" not in str(view)
+            assert f"draft: {final_json}" in view[-1]["content"]
+            assert "WROTE_OK" in view[-1]["content"]
+            assert [m["role"] for m in view] == ["system", "user"]
+        elif n == 3:
+            assert "WROTE_OK" not in view[1]["content"]
+        elif n == 4:
+            assert f"confirmed: {final_json}" in view[-1]["content"]
+            assert "draft:" not in view[-1]["content"]
+
+    traj = env.get_trajectories(ids)[0]
+    assert step.done and traj.total_reward == 1.0
+    metrics = env.rollout_metrics(traj)
+    assert metrics["episode/context_edits"] == 2.0
+    assert metrics["episode/bash_calls"] == 5.0
+    assert metrics["outcome/exact_match"] == 1.0
+    env.cleanup(ids)
+    return env, traj, sent, query_row
+
+
+def test_surgical_tools_and_bash_context_modes(tmp_path):
+    play_surgical_episode(tmp_path / "surgical", capture=False)
+    play_bash_episode(tmp_path / "bash", capture=False)
+
+
+def test_bash_context_security_reverts_symlinks_dirs_overflow_and_hides_secrets(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOP_SECRET_BASH_KEY", "bash-secret-777")
+    cases_dir = tmp_path / "cases"
+    row = build_synthetic_log_cases(cases_dir, 2, seed=41, lines_per_case=100, split_tag="bsec")[1]
+    env = LogRCAEnvironment(
+        str(cases_dir),
+        context_mode="bash_context",
+        max_turns=10,
+        max_context_chars=120,
+        python_timeout=1.0,
+    )
+    ctx = {"answer": row["answer"], "case_id": row["case_id"], "task_kind": row["task_kind"]}
+    ids, _ = env.reset([row["question"]], [ctx])
+
+    # Seed valid notes first.
+    step = env.step(ids, [""], [tool_call("run_bash", command="printf 'safe notes' > context.md")])[0]
+    assert "safe notes" in step.observation[-1]["content"]
+
+    # 1. Symlink replacement must be refused and reverted.
+    step = env.step(ids, [""], [tool_call("run_bash", command="rm -f context.md && ln -s /etc/hosts context.md")])[0]
+    assert "symlink" in step.observation[-1]["content"].lower()
+
+    # 2. Directory replacement must be refused and reverted.
+    step = env.step(ids, [""], [tool_call("run_bash", command="rm -f context.md && mkdir context.md")])[0]
+    assert "regular file" in step.observation[-1]["content"].lower()
+
+    # 3. Size overflow must be refused and reverted to 'safe notes'.
+    step = env.step(ids, [""], [tool_call("run_bash", command="python3 -c \"print('x'*200)\" > context.md")])[0]
+    assert "reverted" in step.observation[-1]["content"].lower()
+
+    # 4. Verify previous valid notes survived all rejected attacks and secrets are absent.
+    step = env.step(
+        ids, [""], [tool_call("run_bash", command="cat context.md && echo '|SECRET='\"${TOP_SECRET_BASH_KEY:-NONE}\"")]
+    )[0]
+    reply = step.observation[-1]["content"]
+    assert "safe notes" in reply and "SECRET=NONE" in reply and "bash-secret-777" not in reply
+
+    # 5. Timeout kills hung bash pipelines cleanly.
+    step = env.step(ids, [""], [tool_call("run_bash", command="sleep 5")])[0]
+    assert "timed out" in step.observation[-1]["content"].lower()
+
+    env.cleanup(ids)
+
+
+@pytest.mark.parametrize("context_mode", ["surgical_tools", "bash_context"])
+def test_async_file_edit_arms_engine_receives_edited_context(tmp_path, context_mode):
+    cases_dir = tmp_path / "cases"
+    rows = build_synthetic_log_cases(cases_dir, 3, seed=37, lines_per_case=120, split_tag=context_mode)
+    query_row = next(r for r in rows if r["task_kind"] == "log_query")
+    expected = json.loads(query_row["answer"])["expected"]
+    final_json = json.dumps(expected)
+
+    env = LogRCAEnvironment(
+        str(cases_dir),
+        context_mode=context_mode,
+        max_turns=4,
+        tool_success_reward=0.0,
+        audit_dir=str(tmp_path / "edit-captures"),
+    )
+    sent = []
+
+    async def request_turn(messages, config, effort):
+        sent.append(messages)
+        if context_mode == "surgical_tools":
+            edit_action = tool_call("write_context", content=f"Answer ready: {final_json}")
+            probe_action = tool_call("run_python", code="print('FILE_ARM_EVIDENCE ONE TWO THREE FOUR FIVE')")
+        else:
+            edit_action = tool_call("run_bash", command=f"printf 'Answer ready: %s' '{final_json}' > context.md")
+            probe_action = tool_call("run_bash", command="echo 'FILE_ARM_EVIDENCE ONE TWO THREE FOUR FIVE'")
+        actions = [probe_action, edit_action, {}]
+        action = actions[len(sent) - 1]
+        return TurnGeneration(
+            text="" if action else final_json,
+            tool_calls=action.get("tool_calls", []),
+            reasoning="",
+            tokens=1,
+            finish_reason="stop",
+            token_ids=[7],
+            token_logprobs=[-0.25],
+            prompt_token_ids=list(json.dumps(messages).encode()),
+        )
+
+    result = asyncio.run(
+        play_episode(
+            env,
+            query_row["question"],
+            {"answer": query_row["answer"], "case_id": query_row["case_id"], "task_kind": query_row["task_kind"]},
+            EpisodeEffort(None, None, 32),
+            request_turn,
+            RolloutConfig(capture_token_ids=True),
+            log_prefix=f"test-{context_mode}",
+            keep_lost=lambda _: False,
+        )
+    )
+    assert len(sent) == 3 and result.trajectory.total_reward == 1.0
+    assert "FILE_ARM_EVIDENCE" in str(sent[1]) and "FILE_ARM_EVIDENCE" not in str(sent[2])
+    assert "Answer ready:" in sent[2][-1]["content"]
+    assert env.rollout_metrics(result.trajectory)["episode/post_edit_captures"] == 1.0
+    verify_engine_edit(tmp_path, lambda ids: " ".join(m["content"] for m in json.loads(bytes(ids))))
+    proof = json.loads((tmp_path / "verified-edit.json").read_text())
+    assert "file_arm_evidence" in proof["removed_evidence"]

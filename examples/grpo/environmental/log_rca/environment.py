@@ -24,27 +24,82 @@ from halo.environments.protocols.native_tool_use import AsyncNativeToolUseEnviro
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolCallRefused, ToolParameter
 
 EDIT_PREFIX = "Working context saved:\n"
-SUPPORTED_CONTEXT_MODES = ("rewrite_context",)
+BASH_OUTPUT_MARKER = "\n<<<HALO_COMMAND_OUTPUT>>>\n"
+CONTEXT_FILENAME = "context.md"
+SUPPORTED_CONTEXT_MODES = ("rewrite_context", "surgical_tools", "bash_context")
+SURGICAL_EDIT_TOOLS = frozenset({"write_context", "append_context", "edit_context", "delete_context_lines"})
+EDIT_TOOL_NAMES = frozenset({"rewrite_context", "run_bash", "run_python", *SURGICAL_EDIT_TOOLS})
+EVIDENCE_TOOL_NAMES = frozenset({"list_files", "inspect_file", "search_logs", "run_python", "run_bash"})
+
 DEFAULT_MAX_CONTEXT_CHARS = 2400
 DEFAULT_MAX_TOOL_OUTPUT_CHARS = 3200
 DEFAULT_PYTHON_TIMEOUT = 15.0
 DEFAULT_PYTHON_FSIZE_BYTES = 64 * 1024 * 1024
 
-SYSTEM = (
+_BASE_SYSTEM = (
     "You are an SRE and log-forensics engineer investigating a large telemetry or CI/CD incident. "
     "Read-only incident files are available directly in your working directory (for example, 'metrics.csv') "
     "as well as under './incident' (os.environ['INCIDENT_DIR']). "
-    "Files may be megabytes in size and will be truncated if printed raw — use run_python (calling print(...) "
-    "to output results), search_logs, inspect_file, and list_files to aggregate, filter, and verify hypotheses. "
-    "Use rewrite_context to preserve compact working notes (confirmed timestamps, service metrics, schemas, "
-    "and hypotheses) and discard verbose earlier tool outputs. After rewriting, you see only the original task, "
-    "your notes, and subsequent turns; do not re-run checks already confirmed in your notes. "
+    "Files may be megabytes in size and will be truncated if printed raw — use the inspection and execution tools "
+    "to aggregate, filter, and verify hypotheses. "
+)
+
+_CONTEXT_SYSTEM_INSTRUCTIONS = {
+    "rewrite_context": (
+        "Use rewrite_context to preserve compact working notes (confirmed timestamps, service metrics, schemas, "
+        "and hypotheses) and discard verbose earlier tool outputs. After rewriting, you see only the original task, "
+        "your notes, and subsequent turns; do not re-run checks already confirmed in your notes. "
+    ),
+    "surgical_tools": (
+        "Maintain compact working notes in './context.md' using write_context, append_context, edit_context, "
+        "delete_context_lines, and read_context. Every edit to context.md compacts conversation history so you see "
+        "only the original task, the current context.md under 'Your working notes:', and subsequent turns; do not "
+        "re-run checks already confirmed in your notes. "
+    ),
+    "bash_context": (
+        "You have run_bash (and run_python) in your scratch directory alongside read-only './incident' files. "
+        "Maintain compact working notes by editing './context.md' directly (e.g., `cat <<'EOF' > context.md`, "
+        "`printf ... >> context.md`, `sed -i ... context.md`). Whenever a command modifies './context.md', "
+        "conversation history is compacted so you see only the original task, the current context.md under "
+        "'Your working notes:', and subsequent turns; do not re-run checks already confirmed in your notes. "
+    ),
+}
+
+_FINAL_ANSWER_SUFFIX = (
     "Once you have confirmed the root cause, reply immediately with the requested final JSON answer alone."
 )
 
+_DIAGNOSTIC_EDIT_PROMPTS = {
+    "rewrite_context": (
+        " For this diagnostic, inspect the incident, save concise notes with rewrite_context once, "
+        "and once Your working notes already contain the answer respond directly with the final JSON."
+    ),
+    "surgical_tools": (
+        " For this diagnostic, inspect the incident, save concise notes to context.md with write_context "
+        "(or append_context/edit_context) once, and once Your working notes already contain the answer respond "
+        "directly with the final JSON."
+    ),
+    "bash_context": (
+        " For this diagnostic, inspect the incident, save concise notes by writing to ./context.md via run_bash "
+        "(for example `cat <<'EOF' > context.md`) once, and once Your working notes already contain the answer "
+        "respond directly with the final JSON."
+    ),
+}
+
+SYSTEM = _BASE_SYSTEM + _CONTEXT_SYSTEM_INSTRUCTIONS["rewrite_context"] + _FINAL_ANSWER_SUFFIX
+
 
 def accepted_edit(message: Message) -> bool:
-    return message.role == "tool" and message.name == "rewrite_context" and message.content.startswith(EDIT_PREFIX)
+    return message.role == "tool" and message.name in EDIT_TOOL_NAMES and message.content.startswith(EDIT_PREFIX)
+
+
+def extract_edit_notes(message: Message) -> tuple[str, str]:
+    """Split an accepted-edit tool reply into ``(notes, command_output)``."""
+    body = message.content[len(EDIT_PREFIX) :]
+    if BASH_OUTPUT_MARKER in body:
+        notes, cmd_output = body.split(BASH_OUTPUT_MARKER, 1)
+        return notes, cmd_output
+    return body, ""
 
 
 def _truncate_text(text: str, max_chars: int) -> str:
@@ -52,6 +107,13 @@ def _truncate_text(text: str, max_chars: int) -> str:
         return text
     omitted = len(text) - max_chars
     return f"{text[:max_chars]}\n... [truncated {omitted} chars; narrow your query or aggregate in Python]"
+
+
+def _guard_non_edit_output(output: str) -> str:
+    """Ensure raw stdout from an ordinary tool call can never spoof ``EDIT_PREFIX``."""
+    if output.startswith(EDIT_PREFIX):
+        return f"[stdout]\n{output}"
+    return output
 
 
 def _resolve_incident_file(incident_dir: Path, relative_path: str) -> Path:
@@ -97,17 +159,14 @@ def _apply_child_rlimits(timeout: float) -> None:
     resource.setrlimit(resource.RLIMIT_FSIZE, (DEFAULT_PYTHON_FSIZE_BYTES, DEFAULT_PYTHON_FSIZE_BYTES))
 
 
-def _run_python_subprocess(
-    code: str,
+def _run_sandboxed_command(
+    argv: list[str],
     scratch_dir: Path,
     incident_dir: Path,
     *,
     timeout: float,
     max_output_chars: int,
 ) -> str:
-    script = scratch_dir / ".halo_query.py"
-    script.write_text(code, encoding="utf-8")
-    os.chmod(script, 0o644)
     drop_ids = _unprivileged_ids()
     popen_kwargs: dict = {
         "cwd": str(scratch_dir),
@@ -121,7 +180,7 @@ def _run_python_subprocess(
     if drop_ids is not None:
         popen_kwargs["user"] = drop_ids[0]
         popen_kwargs["group"] = drop_ids[1]
-    proc = subprocess.Popen([sys.executable, str(script)], **popen_kwargs)
+    proc = subprocess.Popen(argv, **popen_kwargs)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -139,8 +198,45 @@ def _run_python_subprocess(
     return _truncate_text(output, max_output_chars)
 
 
+def _run_python_subprocess(
+    code: str,
+    scratch_dir: Path,
+    incident_dir: Path,
+    *,
+    timeout: float,
+    max_output_chars: int,
+) -> str:
+    script = scratch_dir / ".halo_query.py"
+    script.write_text(code, encoding="utf-8")
+    os.chmod(script, 0o644)
+    return _run_sandboxed_command(
+        [sys.executable, str(script)],
+        scratch_dir,
+        incident_dir,
+        timeout=timeout,
+        max_output_chars=max_output_chars,
+    )
+
+
+def _run_bash_subprocess(
+    command: str,
+    scratch_dir: Path,
+    incident_dir: Path,
+    *,
+    timeout: float,
+    max_output_chars: int,
+) -> str:
+    return _run_sandboxed_command(
+        ["/bin/bash", "-c", command],
+        scratch_dir,
+        incident_dir,
+        timeout=timeout,
+        max_output_chars=max_output_chars,
+    )
+
+
 class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
-    """Editable-context log/RCA environment with bounded Python execution and deterministic grading."""
+    """Editable-context log/RCA environment with bounded execution, 3 CLM arms, and deterministic grading."""
 
     requires_answer = True
     rewrites_history_in_view = True
@@ -208,22 +304,88 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
                 handler=self._tool_run_python,
             )
         )
-        tools.register(
-            NativeTool(
-                "rewrite_context",
-                "Replace the working conversation history with concise notes. An empty string clears history.",
-                [ToolParameter("text", "string", f"New working notes, up to {max_context_chars} characters.")],
-                handler=self._tool_rewrite_context,
-            )
-        )
+        self._register_context_tools(tools)
 
-        system = SYSTEM
+        system = _BASE_SYSTEM + _CONTEXT_SYSTEM_INSTRUCTIONS[context_mode] + _FINAL_ANSWER_SUFFIX
         if prompt_for_edit:
-            system += (
-                " For this diagnostic, inspect the incident, save concise notes with rewrite_context once, "
-                "and once Your working notes already contain the answer respond directly with the final JSON."
-            )
+            system += _DIAGNOSTIC_EDIT_PROMPTS[context_mode]
         super().__init__(tool_registry=tools, system_prompt=system, max_tool_calls_per_turn=1, **kwargs)
+
+    def _register_context_tools(self, tools: NativeToolRegistry) -> None:
+        if self.context_mode == "rewrite_context":
+            tools.register(
+                NativeTool(
+                    "rewrite_context",
+                    "Replace the working conversation history with concise notes. An empty string clears history.",
+                    [ToolParameter("text", "string", f"New working notes, up to {self.max_context_chars} chars.")],
+                    handler=self._tool_rewrite_context,
+                )
+            )
+            return
+        if self.context_mode == "surgical_tools":
+            tools.register(
+                NativeTool(
+                    "read_context",
+                    "Read the current './context.md' working notes with 1-based line numbers.",
+                    [],
+                    handler=self._tool_read_context,
+                )
+            )
+            tools.register(
+                NativeTool(
+                    "write_context",
+                    "Overwrite './context.md' with concise working notes and compact conversation history.",
+                    [
+                        ToolParameter(
+                            "content",
+                            "string",
+                            f"Full new content for context.md, up to {self.max_context_chars} characters.",
+                        )
+                    ],
+                    handler=self._tool_write_context,
+                )
+            )
+            tools.register(
+                NativeTool(
+                    "append_context",
+                    "Append concise notes to './context.md' and compact conversation history.",
+                    [ToolParameter("text", "string", "Text to append to context.md.")],
+                    handler=self._tool_append_context,
+                )
+            )
+            tools.register(
+                NativeTool(
+                    "edit_context",
+                    "Replace one exact unique substring inside './context.md' and compact conversation history.",
+                    [
+                        ToolParameter("old_text", "string", "Exact existing substring to replace in context.md."),
+                        ToolParameter("new_text", "string", "Replacement text (may be empty to delete)."),
+                    ],
+                    handler=self._tool_edit_context,
+                )
+            )
+            tools.register(
+                NativeTool(
+                    "delete_context_lines",
+                    "Delete a 1-based inclusive line range from './context.md' and compact conversation history.",
+                    [
+                        ToolParameter("start_line", "integer", "1-based first line to delete."),
+                        ToolParameter("end_line", "integer", "1-based last line to delete (inclusive)."),
+                    ],
+                    handler=self._tool_delete_context_lines,
+                )
+            )
+            return
+        if self.context_mode == "bash_context":
+            tools.register(
+                NativeTool(
+                    "run_bash",
+                    "Run a bounded bash command in the scratch workspace (read-only './incident', writable "
+                    f"'./context.md' up to {self.max_context_chars} chars). Editing './context.md' compacts history.",
+                    [ToolParameter("command", "string", "Bash command to execute in the scratch directory.")],
+                    handler=self._tool_run_bash,
+                )
+            )
 
     def _incident_dir_for(self, trajectory: Trajectory) -> Path:
         ctx = trajectory.info.get(CONTEXT_KEY) or {}
@@ -258,9 +420,15 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
             os.chmod(dst, 0o444)
             # Also link at scratch root so both open('metrics.csv') and open('incident/metrics.csv') work.
             os.symlink(dst, scratch / src.name)
+        if self.context_mode in ("surgical_tools", "bash_context"):
+            ctx_file = scratch / CONTEXT_FILENAME
+            ctx_file.write_text("", encoding="utf-8")
+            os.chmod(ctx_file, 0o644 if self.context_mode == "bash_context" else 0o444)
         drop_ids = _unprivileged_ids()
         if drop_ids is not None:
             os.chown(scratch, drop_ids[0], drop_ids[1])
+            if self.context_mode == "bash_context":
+                os.chown(scratch / CONTEXT_FILENAME, drop_ids[0], drop_ids[1])
             os.chmod(scratch, 0o700)
             os.chmod(local_incident, 0o555)
         self._scratch_dirs[key] = scratch
@@ -271,6 +439,65 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
         if trajectory is None:
             raise ToolCallRefused("No active episode trajectory bound.")
         return trajectory, self._incident_dir_for(trajectory)
+
+    def _context_file_for(self, trajectory: Trajectory, incident_dir: Path) -> Path:
+        scratch = self._scratch_dir_for(trajectory, incident_dir)
+        return scratch / CONTEXT_FILENAME
+
+    def _read_context_file(self, ctx_file: Path) -> str:
+        if not ctx_file.exists():
+            return ""
+        return ctx_file.read_text(encoding="utf-8")
+
+    def _write_context_file(self, ctx_file: Path, content: str) -> None:
+        if ctx_file.is_symlink():
+            ctx_file.unlink()
+        if ctx_file.exists():
+            os.chmod(ctx_file, 0o644)
+        ctx_file.write_text(content, encoding="utf-8")
+        mode = 0o644 if self.context_mode == "bash_context" else 0o444
+        os.chmod(ctx_file, mode)
+        drop_ids = _unprivileged_ids()
+        if drop_ids is not None and self.context_mode == "bash_context":
+            os.chown(ctx_file, drop_ids[0], drop_ids[1])
+
+    def _validate_and_commit_context(self, ctx_file: Path, new_content: str) -> str:
+        if len(new_content) > self.max_context_chars:
+            raise ToolCallRefused(f"Keep context.md within {self.max_context_chars} characters.")
+        self._write_context_file(ctx_file, new_content)
+        return EDIT_PREFIX + new_content
+
+    def _capture_bash_context_edit(self, ctx_file: Path, before: str, output: str) -> str:
+        """Validate ``context.md`` after a bash/python command in ``bash_context`` mode; compact if modified."""
+        if ctx_file.is_symlink():
+            ctx_file.unlink()
+            self._write_context_file(ctx_file, before)
+            raise ToolCallRefused("context.md must be a regular file, not a symlink; edit reverted.")
+        if ctx_file.exists() and not ctx_file.is_file():
+            if ctx_file.is_dir():
+                shutil.rmtree(ctx_file, ignore_errors=True)
+            else:
+                ctx_file.unlink(missing_ok=True)
+            self._write_context_file(ctx_file, before)
+            raise ToolCallRefused("context.md must remain a regular file; edit reverted.")
+        try:
+            after = ctx_file.read_text(encoding="utf-8") if ctx_file.exists() else ""
+        except UnicodeDecodeError as exc:
+            self._write_context_file(ctx_file, before)
+            raise ToolCallRefused("context.md must contain valid UTF-8 text; edit reverted.") from exc
+        if len(after) > self.max_context_chars:
+            self._write_context_file(ctx_file, before)
+            raise ToolCallRefused(
+                f"context.md grew to {len(after)} chars (limit {self.max_context_chars}); edit reverted. "
+                "Keep context.md concise."
+            )
+        if not ctx_file.exists():
+            self._write_context_file(ctx_file, "")
+        if after != before:
+            if output and output != "(no output)":
+                return f"{EDIT_PREFIX}{after}{BASH_OUTPUT_MARKER}{output}"
+            return EDIT_PREFIX + after
+        return _guard_non_edit_output(output)
 
     def _tool_list_files(self) -> str:
         _, incident_dir = self._active_incident_dir()
@@ -298,7 +525,9 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
                 if lineno > end_line:
                     break
                 collected.append(f"{lineno}: {line.rstrip()}")
-        return _truncate_text("\n".join(collected) or "(past end of file)", self.max_tool_output_chars)
+        return _guard_non_edit_output(
+            _truncate_text("\n".join(collected) or "(past end of file)", self.max_tool_output_chars)
+        )
 
     def _tool_search_logs(self, path: str, pattern: str, max_matches: int = 20) -> str:
         if not pattern:
@@ -320,25 +549,98 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
                     matches.append(f"{lineno}: {line.rstrip()}")
                     if len(matches) >= max_matches:
                         break
-        return _truncate_text("\n".join(matches) or "No matches.", self.max_tool_output_chars)
+        return _guard_non_edit_output(_truncate_text("\n".join(matches) or "No matches.", self.max_tool_output_chars))
 
     def _tool_run_python(self, code: str) -> str:
         if not code.strip():
             raise ToolCallRefused("code must be non-empty.")
         trajectory, incident_dir = self._active_incident_dir()
         scratch = self._scratch_dir_for(trajectory, incident_dir)
-        return _run_python_subprocess(
+        ctx_file = scratch / CONTEXT_FILENAME
+        before = self._read_context_file(ctx_file) if self.context_mode == "bash_context" else ""
+        output = _run_python_subprocess(
             code,
             scratch,
             scratch / "incident",
             timeout=self.python_timeout,
             max_output_chars=self.max_tool_output_chars,
         )
+        if self.context_mode == "bash_context":
+            return self._capture_bash_context_edit(ctx_file, before, output)
+        return _guard_non_edit_output(output)
+
+    def _tool_run_bash(self, command: str) -> str:
+        if not command.strip():
+            raise ToolCallRefused("command must be non-empty.")
+        trajectory, incident_dir = self._active_incident_dir()
+        scratch = self._scratch_dir_for(trajectory, incident_dir)
+        ctx_file = scratch / CONTEXT_FILENAME
+        before = self._read_context_file(ctx_file)
+        output = _run_bash_subprocess(
+            command,
+            scratch,
+            scratch / "incident",
+            timeout=self.python_timeout,
+            max_output_chars=self.max_tool_output_chars,
+        )
+        return self._capture_bash_context_edit(ctx_file, before, output)
 
     def _tool_rewrite_context(self, text: str) -> str:
         if len(text) > self.max_context_chars:
             raise ToolCallRefused(f"Keep the working context within {self.max_context_chars} characters.")
         return EDIT_PREFIX + text
+
+    def _tool_read_context(self) -> str:
+        trajectory, incident_dir = self._active_incident_dir()
+        ctx_file = self._context_file_for(trajectory, incident_dir)
+        content = self._read_context_file(ctx_file)
+        if not content:
+            return "(context.md is empty)"
+        numbered = [f"{i}: {line}" for i, line in enumerate(content.splitlines(), start=1)]
+        return "\n".join(numbered)
+
+    def _tool_write_context(self, content: str) -> str:
+        trajectory, incident_dir = self._active_incident_dir()
+        ctx_file = self._context_file_for(trajectory, incident_dir)
+        return self._validate_and_commit_context(ctx_file, content)
+
+    def _tool_append_context(self, text: str) -> str:
+        if not text:
+            raise ToolCallRefused("text to append must be non-empty.")
+        trajectory, incident_dir = self._active_incident_dir()
+        ctx_file = self._context_file_for(trajectory, incident_dir)
+        current = self._read_context_file(ctx_file)
+        separator = "\n" if current and not current.endswith("\n") else ""
+        return self._validate_and_commit_context(ctx_file, current + separator + text)
+
+    def _tool_edit_context(self, old_text: str, new_text: str) -> str:
+        if not old_text:
+            raise ToolCallRefused("old_text must be non-empty.")
+        trajectory, incident_dir = self._active_incident_dir()
+        ctx_file = self._context_file_for(trajectory, incident_dir)
+        current = self._read_context_file(ctx_file)
+        matches = current.count(old_text)
+        if matches == 0:
+            raise ToolCallRefused("old_text was not found in context.md. Use read_context to inspect exact text.")
+        if matches > 1:
+            raise ToolCallRefused(
+                f"old_text matched {matches} times in context.md; provide more surrounding context so it is unique."
+            )
+        updated = current.replace(old_text, new_text, 1)
+        return self._validate_and_commit_context(ctx_file, updated)
+
+    def _tool_delete_context_lines(self, start_line: int, end_line: int) -> str:
+        if type(start_line) is not int or type(end_line) is not int or start_line < 1 or end_line < start_line:
+            raise ToolCallRefused("start_line and end_line must be 1-based integers with 1 <= start_line <= end_line.")
+        trajectory, incident_dir = self._active_incident_dir()
+        ctx_file = self._context_file_for(trajectory, incident_dir)
+        lines = self._read_context_file(ctx_file).splitlines()
+        if not lines or end_line > len(lines):
+            raise ToolCallRefused(
+                f"Line range {start_line}..{end_line} is out of bounds for context.md ({len(lines)} lines)."
+            )
+        kept = [*lines[: start_line - 1], *lines[end_line:]]
+        return self._validate_and_commit_context(ctx_file, "\n".join(kept))
 
     def _release_episode(self, episode_id: int) -> None:
         trajectory = self._trajectories.get(episode_id)
@@ -353,8 +655,11 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
             if accepted_edit(messages[index]):
                 original = next(i for i, message in enumerate(messages) if message.role == "user")
                 question = messages[original]
-                notes = messages[index].content[len(EDIT_PREFIX) :]
-                current = replace(question, content=f"{question.content}\n\nYour working notes:\n{notes}")
+                notes, cmd_output = extract_edit_notes(messages[index])
+                body = f"{question.content}\n\nYour working notes:\n{notes}"
+                if cmd_output and index == len(messages) - 1:
+                    body += f"\n\nLast command output:\n{cmd_output}"
+                current = replace(question, content=body)
                 messages = [*messages[:original], current, *messages[index + 1 :]]
                 break
         view = super().observation_view(messages)
@@ -386,12 +691,17 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
 
     def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
         metrics = super().rollout_metrics(trajectory)
-        edits = captures = python_calls = 0
+        edits = captures = python_calls = bash_calls = surgical_calls = 0
         for message in trajectory.messages:
-            if accepted_edit(message):
-                edits += 1
-            elif message.role == "tool" and message.name == "run_python":
-                python_calls += 1
+            if message.role == "tool":
+                if message.name == "run_python":
+                    python_calls += 1
+                elif message.name == "run_bash":
+                    bash_calls += 1
+                elif message.name in SURGICAL_EDIT_TOOLS:
+                    surgical_calls += 1
+                if accepted_edit(message):
+                    edits += 1
             elif (
                 edits
                 and message.role == "assistant"
@@ -404,6 +714,8 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
         metrics["episode/context_edits"] = float(edits)
         metrics["episode/post_edit_captures"] = float(captures)
         metrics["episode/python_calls"] = float(python_calls)
+        metrics["episode/bash_calls"] = float(bash_calls)
+        metrics["episode/surgical_edit_calls"] = float(surgical_calls)
         metrics["outcome/exact_match"] = 1.0 if trajectory.info.get("log_rca_exact_match") else 0.0
         if captures and self.audit_dir:
             self._save_edit_capture(trajectory.messages)
@@ -421,13 +733,14 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
             evidence = [
                 m.content
                 for m in self.observation_view(messages[: i - 1])
-                if m.role == "tool" and m.name in {"list_files", "inspect_file", "search_logs", "run_python"}
+                if m.role == "tool" and m.name in EVIDENCE_TOOL_NAMES
             ]
             if evidence:
                 self.audit_dir.mkdir(parents=True, exist_ok=True)
+                notes, _ = extract_edit_notes(edit)
                 record = {
                     "evidence": evidence,
-                    "notes": edit.content[len(EDIT_PREFIX) :],
+                    "notes": notes,
                     "before_prompt_ids": before.prompt_token_ids,
                     "after_prompt_ids": after.prompt_token_ids,
                     "edit_completion_ids": before.token_ids,

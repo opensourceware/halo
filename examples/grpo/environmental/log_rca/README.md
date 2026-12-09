@@ -14,7 +14,10 @@ Ground-truth files (`inject_time.txt`, `root_cause.txt`, `env.json`, `injection.
 ## Tools & Context Editing
 
 - `list_files`, `inspect_file`, `search_logs`, and `run_python` (bounded timeout, truncated stdout, sanitized environment) force the model to filter and aggregate megabyte-scale files programmatically instead of dumping raw logs.
-- Pilot v1 uses `context_mode="rewrite_context"` (up to 2,400 chars) to isolate the dataset, sandbox, and reward signal before running the CLM v2 3-way ablation (`rewrite_context` vs surgical `context.md` tools vs unfettered Bash edits on `context.md`).
+- Three context-editing ablation arms share the same incident sandbox, `2,400`-char working-note budget, and post-edit prompt format (`--context-mode`):
+  1. `rewrite_context`: whole-context replacement via `rewrite_context(text)`.
+  2. `surgical_tools`: file-editing tools over `./context.md` (`write_context`, `append_context`, `edit_context`, `delete_context_lines`, `read_context`).
+  3. `bash_context`: unfettered sandboxed Bash (`run_bash`) editing `./context.md` directly (e.g., `cat`, `printf`, `sed -i`, `awk`) with automatic symlink/size-cap/UTF-8 validation and reversion on violation.
 
 ## Launch on Modal
 

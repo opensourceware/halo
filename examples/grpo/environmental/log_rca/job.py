@@ -109,20 +109,24 @@ def make_config(
     """Build Halo environmental GRPO recipe for Track 1 log/RCA CLM training."""
     inkling = family == "inkling"
     ntrain = 2 if inkling else 1
-    # Train batch: 4 prompts x 8 generations = 32 episodes/step across all trainer ranks.
+    # Train batch: 4 prompts x 8 generations = 32 episodes/step; smoke: 2 prompts x 4 generations = 8 episodes/step.
     num_generations = 4 if smoke else 8
-    grad_accum = 4 if smoke else 32 // ntrain
+    grad_accum = (8 if smoke else 32) // ntrain
     per_rank_concurrency = grad_accum
     resolved_data = data_dir or (run / "data")
     resolved_report_to = (
-        report_to if report_to is not None else ("wandb" if os.environ.get("WANDB_API_KEY") else "none")
+        report_to if report_to is not None else ("wandb" if os.environ.get("WANDB_API_KEY") else "tensorboard")
     )
 
     if inkling:
         config = yaml.safe_load(INKLING_RECIPE.read_text())
         config["rollout_adapter_dir"] = str(adapter_dir or (run / "adapters"))
-        # Pack multi-turn rows into 8192-token bins to amortize 48-layer frozen-bank dequants, with host offload.
-        config["packed_microbatch_tokens"] = 8192
+        if smoke:
+            # Smoke has only 4 slots/rank, so one long episode can force a >20k-token packed bin; keep smoke unpacked.
+            config.pop("packed_microbatch_tokens", None)
+        else:
+            # Train (16 slots/rank) balances rows across 16 bins, amortizing 48-layer frozen-bank dequants cleanly.
+            config["packed_microbatch_tokens"] = 8192
         config["max_train_row_tokens"] = 4096
         config["gradient_checkpointing_kwargs"] = {"use_reentrant": True, "offload": True}
         config["loss_forward_importance_weights"] = True
@@ -140,7 +144,7 @@ def make_config(
             "gradient_checkpointing_kwargs": {"use_reentrant": False},
             "use_chunked_grpo_logprobs": True,
             "loss_forward_importance_weights": True,
-            "max_train_row_tokens": 8192,
+            "max_train_row_tokens": 6144,
         }
 
     resolved_max_steps = (2 if smoke else -1) if max_steps is None else max_steps
@@ -154,7 +158,7 @@ def make_config(
         max_prompt_length=1024,
         environment_type="log_rca_clm",
         # OpenRCA rca_agent uses max_step=25 x max_turn=5 (up to 125 turns); OpenResearcher p95-p99 tail is 100+.
-        max_turns=25 if smoke else 100,
+        max_turns=(25 if inkling else 45) if smoke else 100,
         environment_kwargs={
             "cases_dir": str(resolved_data / "cases"),
             "context_mode": context_mode,
