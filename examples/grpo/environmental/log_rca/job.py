@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -19,19 +20,107 @@ from examples.grpo.environmental.log_rca.datasets import build_pilot_split
 from examples.grpo.environmental.openresearcher.job import (
     INKLING_RECIPE,
     MODELS,
-    server_args,
     verify_engine_edit,
     verify_run,
 )
 
 
-def make_config(family: str, model: str, run: Path, smoke: bool, context_mode: str = "rewrite_context") -> dict:
-    """Build Halo environmental GRPO recipe for Track 1 log/RCA CLM training."""
+def _server_args(family: str, model: str) -> list[str]:
+    """Build vLLM serving arguments tuned for high-concurrency multi-turn rollouts."""
+    args = [
+        "/opt/rollout/bin/python",
+        "-m",
+        "vllm.entrypoints.openai.api_server",
+        "--model",
+        model,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--return-tokens-as-token-ids",
+        "--enable-prefix-caching",
+        "--logprobs-mode",
+        "processed_logprobs",
+        "--weight-transfer-config",
+        '{"backend":"nccl"}',
+        "--enable-auto-tool-choice",
+        "--moe-backend",
+        "triton",
+        "--max-model-len",
+        "16384",
+    ]
     if family == "inkling":
+        return args + [
+            "--gpu-memory-utilization",
+            "0.92",
+            "--max-num-batched-tokens",
+            "32768",
+            "--max-num-seqs",
+            "64",
+            "--tensor-parallel-size",
+            "2",
+            "--quantization",
+            "inkling2",
+            "--tool-call-parser",
+            "inkling",
+            "--reasoning-parser",
+            "inkling",
+            "--enable-lora",
+            "--max-loras",
+            "2",
+            "--max-cpu-loras",
+            "4",
+            "--max-lora-rank",
+            "16",
+            "--lora-target-modules",
+            "qkvr",
+            "wo_ud",
+        ]
+    return args + [
+        "--gpu-memory-utilization",
+        "0.90",
+        "--max-num-batched-tokens",
+        "16384",
+        "--max-num-seqs",
+        "64",
+        "--config-format",
+        "hf",
+        "--load-format",
+        "hf",
+        "--tokenizer-mode",
+        "hf",
+        "--tool-call-parser",
+        "mistral",
+    ]
+
+
+def make_config(
+    family: str,
+    model: str,
+    run: Path,
+    smoke: bool,
+    context_mode: str = "rewrite_context",
+    max_steps: int | None = None,
+    data_dir: Path | None = None,
+    adapter_dir: Path | None = None,
+) -> dict:
+    """Build Halo environmental GRPO recipe for Track 1 log/RCA CLM training."""
+    inkling = family == "inkling"
+    ntrain = 2 if inkling else 1
+    # Train batch: 4 prompts x 8 generations = 32 episodes/step across all trainer ranks.
+    num_generations = 4 if smoke else 8
+    grad_accum = 4 if smoke else 32 // ntrain
+    per_rank_concurrency = grad_accum
+    resolved_data = data_dir or (run / "data")
+
+    if inkling:
         config = yaml.safe_load(INKLING_RECIPE.read_text())
-        config["rollout_adapter_dir"] = str(run / "adapters")
-        config.pop("packed_microbatch_tokens", None)
+        config["rollout_adapter_dir"] = str(adapter_dir or (run / "adapters"))
+        # Pack multi-turn rows into 8192-token bins to amortize 48-layer frozen-bank dequants, with host offload.
+        config["packed_microbatch_tokens"] = 8192
         config["max_train_row_tokens"] = 4096
+        config["gradient_checkpointing_kwargs"] = {"use_reentrant": True, "offload": True}
+        config["loss_forward_importance_weights"] = True
     else:
         config = {
             "use_liger_kernel": False,
@@ -43,24 +132,26 @@ def make_config(family: str, model: str, run: Path, smoke: bool, context_mode: s
                 r".*language_model\.layers\.\d+\."
                 r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
             ),
-            "gradient_checkpointing_kwargs": {"use_reentrant": False, "offload": True},
+            "gradient_checkpointing_kwargs": {"use_reentrant": False},
             "use_chunked_grpo_logprobs": True,
             "loss_forward_importance_weights": True,
             "max_train_row_tokens": 8192,
         }
+
+    resolved_max_steps = (2 if smoke else -1) if max_steps is None else max_steps
     config.pop("test_size", None)
     config.update(
         model_name_or_path=model,
-        dataset=[str(run / "data/train.jsonl")],
+        dataset=[str(resolved_data / "train.jsonl")],
         prompt_field="question",
         answer_field="answer",
         context_fields=["case_id", "task_kind"],
         max_prompt_length=1024,
         environment_type="log_rca_clm",
         # OpenRCA rca_agent uses max_step=25 x max_turn=5 (up to 125 turns); OpenResearcher p95-p99 tail is 100+.
-        max_turns=100,
+        max_turns=25 if smoke else 100,
         environment_kwargs={
-            "cases_dir": str(run / "data/cases"),
+            "cases_dir": str(resolved_data / "cases"),
             "context_mode": context_mode,
             "prompt_for_edit": smoke,
             "audit_dir": str(run / "edit-captures") if smoke else None,
@@ -68,27 +159,31 @@ def make_config(family: str, model: str, run: Path, smoke: bool, context_mode: s
             "tool_error_penalty": 0.0,
         },
         train_on_sampled_tokens=True,
-        rollout_max_tokens=768,
-        rollout_max_episode_tokens=28672 if family == "ministral" else 12288,
+        rollout_max_tokens=2048 if inkling else 768,
+        rollout_max_episode_tokens=32768 if inkling else 28672,
         rollout_temperature=0.7,
         rollout_top_p=0.95,
-        rollout_actor_budget=4,
-        max_concurrent_rollouts=4,
-        enable_prefetch=False,
+        rollout_actor_budget=8 if smoke else 32,
+        max_concurrent_rollouts=per_rank_concurrency,
+        request_timeout=240.0,
+        episode_timeout=1500.0,
+        enable_prefetch=not smoke,
         per_device_train_batch_size=1,
-        gradient_accumulation_steps=4,
-        num_generations=4,
+        gradient_accumulation_steps=grad_accum,
+        num_generations=num_generations,
         learning_rate=2e-5,
         beta=0.0,
         warmup_steps=0,
-        loss_type="grpo",
-        scale_rewards="group",
-        max_steps=2 if smoke else -1,
+        loss_type="dapo",
+        scale_rewards="batch",
+        drop_degenerate_groups=True,
+        max_steps=resolved_max_steps,
         num_train_epochs=1,
         logging_steps=1,
         logging_first_step=True,
+        log_phase_times=True,
         output_dir=str(run / "training"),
-        save_steps=2 if smoke else 10,
+        save_steps=2 if smoke else (resolved_max_steps if resolved_max_steps > 0 else 10),
         save_total_limit=2,
         save_only_model=smoke,
         save_completions=True,
@@ -100,12 +195,28 @@ def make_config(family: str, model: str, run: Path, smoke: bool, context_mode: s
     return config
 
 
-def main(family: str, mode: str, run: Path, context_mode: str = "rewrite_context") -> None:
+def main(
+    family: str,
+    mode: str,
+    run: Path,
+    context_mode: str = "rewrite_context",
+    max_steps: int | None = None,
+) -> None:
     run.mkdir(parents=True, exist_ok=False)
     smoke = mode == "smoke"
-    logging.info("Run directory %s (mode=%s, context_mode=%s)", run, mode, context_mode)
+    logging.info("Run directory %s (mode=%s, context_mode=%s, max_steps=%s)", run, mode, context_mode, max_steps)
 
-    split_manifest = build_pilot_split(run / "data", smoke=smoke)
+    # Stage case files and runtime LoRA adapters on local NVMe instead of network volume to avoid FUSE stalls.
+    local_data_dir = Path("/tmp/log_rca_data") / run.name
+    local_adapter_dir = Path("/tmp/log_rca_adapters") / run.name
+    shared_dataset_cache = run.parent / "_dataset_cache" if run.parent.is_dir() else None
+    split_manifest = build_pilot_split(local_data_dir, smoke=smoke, hf_cache_dir=shared_dataset_cache)
+    audit_data_dir = run / "data"
+    audit_data_dir.mkdir(exist_ok=True)
+    for meta_name in ("train.jsonl", "eval.jsonl", "split_manifest.json"):
+        src_meta = local_data_dir / meta_name
+        if src_meta.is_file():
+            shutil.copy2(src_meta, audit_data_dir / meta_name)
     model_rev = HfApi().model_info(MODELS[family]).sha
     sources = {
         "model": MODELS[family],
@@ -120,7 +231,16 @@ def main(family: str, mode: str, run: Path, context_mode: str = "rewrite_context
         revision=model_rev,
         ignore_patterns=["consolidated*.safetensors"] if family == "ministral" else None,
     )
-    config = make_config(family, model, run, smoke, context_mode=context_mode)
+    config = make_config(
+        family,
+        model,
+        run,
+        smoke,
+        context_mode=context_mode,
+        max_steps=max_steps,
+        data_dir=local_data_dir,
+        adapter_dir=local_adapter_dir,
+    )
     recipe = run / "recipe.yaml"
     recipe.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
 
@@ -145,7 +265,13 @@ def main(family: str, mode: str, run: Path, context_mode: str = "rewrite_context
             check=True,
         )
 
-    shared = dict(os.environ, NCCL_IB_DISABLE="1", NCCL_NET="Socket", NCCL_DEBUG="WARN")
+    shared = dict(
+        os.environ,
+        NCCL_IB_DISABLE="1",
+        NCCL_NET="Socket",
+        NCCL_DEBUG="WARN",
+        DIST_NCCL_TIMEOUT_MINUTES="35",
+    )
     server_env = dict(
         shared,
         CUDA_VISIBLE_DEVICES=",".join(devices[ntrain:]),
@@ -162,9 +288,21 @@ def main(family: str, mode: str, run: Path, context_mode: str = "rewrite_context
 
     with (
         (run / "vllm.log").open("w") as log,
+        (run / "gpu_util.log").open("w") as gpu_log,
         subprocess.Popen(
-            server_args(family, model, False), cwd="/tmp", env=server_env, stdout=log, stderr=subprocess.STDOUT
+            _server_args(family, model), cwd="/tmp", env=server_env, stdout=log, stderr=subprocess.STDOUT
         ) as server,
+        subprocess.Popen(
+            [
+                "nvidia-smi",
+                "--query-gpu=timestamp,index,utilization.gpu,utilization.memory,memory.used,memory.total",
+                "--format=csv",
+                "-l",
+                "10",
+            ],
+            stdout=gpu_log,
+            stderr=subprocess.DEVNULL,
+        ) as gpu_monitor,
     ):
         try:
             deadline = time.monotonic() + 780
@@ -195,6 +333,7 @@ def main(family: str, mode: str, run: Path, context_mode: str = "rewrite_context
                 ),
             )
         finally:
+            gpu_monitor.terminate()
             server.terminate()
             try:
                 server.wait(timeout=10)
@@ -210,4 +349,5 @@ def main(family: str, mode: str, run: Path, context_mode: str = "rewrite_context
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     mode_arg = sys.argv[4] if len(sys.argv) > 4 else "rewrite_context"
-    main(sys.argv[1], sys.argv[2], Path(sys.argv[3]), context_mode=mode_arg)
+    steps_arg = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] not in ("", "none", "None") else None
+    main(sys.argv[1], sys.argv[2], Path(sys.argv[3]), context_mode=mode_arg, max_steps=steps_arg)

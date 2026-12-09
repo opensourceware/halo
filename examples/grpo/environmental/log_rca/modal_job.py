@@ -25,7 +25,13 @@ def _render_dockerfile(server_image: str, train_image: str) -> str:
     return "\n".join(rendered_lines) + "\n"
 
 
-def launch(family: str, mode: str, seconds: int, context_mode: str = "rewrite_context") -> None:
+def launch(
+    family: str,
+    mode: str,
+    seconds: int,
+    context_mode: str = "rewrite_context",
+    max_steps: int | None = None,
+) -> None:
     if family not in ("ministral", "inkling"):
         raise ValueError("Select ministral or inkling")
     inkling = family == "inkling"
@@ -53,17 +59,18 @@ def launch(family: str, mode: str, seconds: int, context_mode: str = "rewrite_co
             "-o",
             "pipefail",
             "-c",
-            'python -u -m examples.grpo.environmental.log_rca.job "$1" "$2" "/results/$3" "$4" '
+            'python -u -m examples.grpo.environmental.log_rca.job "$1" "$2" "/results/$3" "$4" "$5" '
             '2>&1 | tee "/results/$3.log"',
             "halo",
             family,
             mode,
             run_id,
             context_mode,
+            "" if max_steps is None else str(max_steps),
             app=app,
             image=image,
             gpu="B300:4" if inkling else "H100:2",
-            cpu=(4, 16 if inkling else 8),
+            cpu=(8, 16),
             memory=(131072, 384 * 1024 if inkling else 262144),
             volumes={"/results": volume},
             workdir="/workspace",
@@ -86,14 +93,64 @@ def launch(family: str, mode: str, seconds: int, context_mode: str = "rewrite_co
 
 
 @app.local_entrypoint()
-def smoke(context_mode: str = "rewrite_context") -> None:
-    """Two GRPO steps on two H100s over synthetic multi-file log incidents."""
-    launch("ministral", "smoke", SMOKE_SECONDS, context_mode=context_mode)
+def prefetch_model(model: str = "inkling") -> None:
+    """Download model weights into the persistent Modal volume on a cheap CPU container (no GPU cost)."""
+    models = {
+        "ministral": "mistralai/Ministral-3-14B-Instruct-2512-BF16",
+        "inkling": "thinkingmachines/Inkling-2-Small",
+    }
+    if model not in models:
+        raise ValueError("Select ministral or inkling")
+    repo_id = models[model]
+    volume = modal.Volume.from_name("halo-log-rca-runs", create_if_missing=True)
+    image = modal.Image.debian_slim(python_version="3.12").pip_install("huggingface_hub[hf_xet]")
+    ignore_arg = '["consolidated*.safetensors"]' if model == "ministral" else "None"
+    script = (
+        "from huggingface_hub import HfApi, snapshot_download; "
+        f"rev = HfApi().model_info({repo_id!r}).sha; "
+        f"path = snapshot_download({repo_id!r}, revision=rev, ignore_patterns={ignore_arg}, max_workers=8); "
+        'print(f"Cached {rev} at {path}", flush=True)'
+    )
+    sandbox = modal.Sandbox.create(
+        "python",
+        "-u",
+        "-c",
+        script,
+        app=app,
+        image=image,
+        cpu=8,
+        memory=32768,
+        volumes={"/results": volume},
+        env={"HF_HOME": "/results/hf_cache", "HF_HUB_ENABLE_HF_TRANSFER": "1"},
+        timeout=3600,
+    )
+    try:
+        for line in sandbox.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        sandbox.wait()
+        if sandbox.returncode != 0:
+            raise RuntimeError(f"Prefetch sandbox exit {sandbox.returncode}")
+    finally:
+        if sandbox.poll() is None:
+            sandbox.terminate(wait=True)
 
 
 @app.local_entrypoint()
-def train(model: str, hours: int, context_mode: str = "rewrite_context") -> None:
+def smoke(model: str = "ministral", context_mode: str = "rewrite_context") -> None:
+    """Two GRPO steps over synthetic multi-file log incidents for ministral (H100:2) or inkling (B300:4)."""
+    launch(model, "smoke", SMOKE_SECONDS, context_mode=context_mode)
+
+
+@app.local_entrypoint()
+def train(model: str, hours: int, context_mode: str = "rewrite_context", max_steps: int = -1) -> None:
     """Full Track 1 training allocation with real RCAEval + synthetic train and OOD ops-lite + LogDx-CI eval."""
     if not 1 <= hours <= 24:
         raise ValueError("Set hours between 1 and 24 for the training allocation")
-    launch(model, "train", hours * 3600, context_mode=context_mode)
+    launch(
+        model,
+        "train",
+        hours * 3600,
+        context_mode=context_mode,
+        max_steps=None if max_steps < 0 else max_steps,
+    )

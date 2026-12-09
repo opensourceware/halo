@@ -785,6 +785,7 @@ def build_pilot_split(
     opslite_eval_limit: int = 120,
     logdx_eval_limit: int = 80,
     seed: int = 42,
+    hf_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Build Track 1 ``train.jsonl``, ``eval.jsonl``, staged input-only ``cases/``, and provenance manifest."""
     output.mkdir(parents=True, exist_ok=False)
@@ -806,7 +807,9 @@ def build_pilot_split(
             OPSLITE_DATASET: api.dataset_info(OPSLITE_DATASET).sha,
             LOGDX_CI_DATASET: api.dataset_info(LOGDX_CI_DATASET).sha,
         }
-        cache_dir = output / "_hf_cache"
+        cache_dir = hf_cache_dir if hf_cache_dir is not None else output / "_hf_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(cache_dir, 0o700)
         rcaeval_dir = _download_rcaeval(cache_dir, rcaeval_suites, revisions[RCAEVAL_DATASET])
         opslite_dir = _download_opslite(cache_dir, revisions[OPSLITE_DATASET], ("ts",), opslite_eval_limit)
         logdx_dir = _download_logdx_ci(cache_dir, revisions[LOGDX_CI_DATASET], ("v2_holdout", "holdout"))
