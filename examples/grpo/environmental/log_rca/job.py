@@ -103,6 +103,8 @@ def make_config(
     max_steps: int | None = None,
     data_dir: Path | None = None,
     adapter_dir: Path | None = None,
+    eval_steps: int | None = None,
+    report_to: str | None = None,
 ) -> dict:
     """Build Halo environmental GRPO recipe for Track 1 log/RCA CLM training."""
     inkling = family == "inkling"
@@ -112,6 +114,9 @@ def make_config(
     grad_accum = 4 if smoke else 32 // ntrain
     per_rank_concurrency = grad_accum
     resolved_data = data_dir or (run / "data")
+    resolved_report_to = (
+        report_to if report_to is not None else ("wandb" if os.environ.get("WANDB_API_KEY") else "none")
+    )
 
     if inkling:
         config = yaml.safe_load(INKLING_RECIPE.read_text())
@@ -187,11 +192,22 @@ def make_config(
         save_total_limit=2,
         save_only_model=smoke,
         save_completions=True,
-        report_to="none",
+        report_to=resolved_report_to,
         seed=42,
         data_seed=42,
         eval_strategy="no",
     )
+    if eval_steps is not None and eval_steps > 0 and not smoke:
+        config.update(
+            eval_dataset=[str(resolved_data / "eval.jsonl")],
+            eval_strategy="steps",
+            eval_steps=eval_steps,
+            eval_on_start=True,
+            per_device_eval_batch_size=1,
+            num_generations_eval=1,
+            eval_rollout_batch_size=min(per_rank_concurrency, 16),
+            dataloader_drop_last=False,
+        )
     return config
 
 
@@ -201,10 +217,18 @@ def main(
     run: Path,
     context_mode: str = "rewrite_context",
     max_steps: int | None = None,
+    eval_steps: int | None = None,
 ) -> None:
     run.mkdir(parents=True, exist_ok=False)
     smoke = mode == "smoke"
-    logging.info("Run directory %s (mode=%s, context_mode=%s, max_steps=%s)", run, mode, context_mode, max_steps)
+    logging.info(
+        "Run directory %s (mode=%s, context_mode=%s, max_steps=%s, eval_steps=%s)",
+        run,
+        mode,
+        context_mode,
+        max_steps,
+        eval_steps,
+    )
 
     # Stage case files and runtime LoRA adapters on local NVMe instead of network volume to avoid FUSE stalls.
     local_data_dir = Path("/tmp/log_rca_data") / run.name
@@ -240,6 +264,7 @@ def main(
         max_steps=max_steps,
         data_dir=local_data_dir,
         adapter_dir=local_adapter_dir,
+        eval_steps=eval_steps,
     )
     recipe = run / "recipe.yaml"
     recipe.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
@@ -260,6 +285,7 @@ def main(
                 "-q",
                 "tests/cpu/environments/test_log_rca_datasets.py",
                 "tests/cpu/environments/test_log_rca_clm.py",
+                "tests/cpu/environments/test_log_rca_eval.py",
                 "tests/cpu/grpo/test_log_rca_clm_rows.py",
             ],
             check=True,
@@ -350,4 +376,12 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     mode_arg = sys.argv[4] if len(sys.argv) > 4 else "rewrite_context"
     steps_arg = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] not in ("", "none", "None") else None
-    main(sys.argv[1], sys.argv[2], Path(sys.argv[3]), context_mode=mode_arg, max_steps=steps_arg)
+    eval_steps_arg = int(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] not in ("", "none", "None") else None
+    main(
+        sys.argv[1],
+        sys.argv[2],
+        Path(sys.argv[3]),
+        context_mode=mode_arg,
+        max_steps=steps_arg,
+        eval_steps=eval_steps_arg,
+    )

@@ -19,12 +19,25 @@ Ground-truth files (`inject_time.txt`, `root_cause.txt`, `env.json`, `injection.
 ## Launch on Modal
 
 ```bash
-# Two-step Ministral smoke test (synthetic log cases + CPU pytest gate + edit capture check)
-modal run --env main examples/grpo/environmental/log_rca/modal_job.py::smoke
+# Pre-warm Inkling-2-Small weights on a cheap CPU container (no GPU cost)
+modal run --env main examples/grpo/environmental/log_rca/modal_job.py::prefetch_model --model inkling
 
-# Full Track 1 training (stages both data/train.jsonl and held-out data/eval.jsonl)
-modal run --env main examples/grpo/environmental/log_rca/modal_job.py::train --model ministral --hours 4
-modal run --env main examples/grpo/environmental/log_rca/modal_job.py::train --model inkling --hours 4
+# Two-step smoke test (synthetic log cases + CPU pytest gate + edit capture check)
+modal run --env main examples/grpo/environmental/log_rca/modal_job.py::smoke --model ministral
+modal run --env main examples/grpo/environmental/log_rca/modal_job.py::smoke --model inkling
+
+# Full Track 1 training (4x8=32 batch; optional --eval-steps and --wandb-secret)
+modal run --env main examples/grpo/environmental/log_rca/modal_job.py::train \
+  --model ministral --hours 12 --eval-steps 20 --wandb-secret wandb-secret
+modal run --env main examples/grpo/environmental/log_rca/modal_job.py::train \
+  --model inkling --hours 9 --eval-steps 20 --wandb-secret wandb-secret
+
+# Standalone held-out dev-set eval (ops-lite + LogDx-CI, serving-only GPUs: H100:1 / B300:2)
+modal run --env main examples/grpo/environmental/log_rca/modal_job.py::evaluate --model ministral
+modal run --env main examples/grpo/environmental/log_rca/modal_job.py::evaluate \
+  --model ministral --checkpoint /results/<run>/training/checkpoint-10
+modal run --env main examples/grpo/environmental/log_rca/modal_job.py::evaluate \
+  --model inkling --checkpoint /results/<run>/training/checkpoint-2
 ```
 
 Run the CPU regression suite in the Halo image:
@@ -33,5 +46,6 @@ Run the CPU regression suite in the Halo image:
 python -m pytest -q \
   tests/cpu/environments/test_log_rca_datasets.py \
   tests/cpu/environments/test_log_rca_clm.py \
+  tests/cpu/environments/test_log_rca_eval.py \
   tests/cpu/grpo/test_log_rca_clm_rows.py
 ```

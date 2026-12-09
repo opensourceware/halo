@@ -1,0 +1,117 @@
+"""CPU tests for Track 1 dev-set evaluation wiring, summary aggregation, and in-training eval config invariants."""
+
+from pathlib import Path
+
+import pytest
+
+from examples.grpo.environmental.log_rca.evaluate import build_eval_namespace, build_eval_summary
+from examples.grpo.environmental.log_rca.job import make_config
+
+pytestmark = pytest.mark.cpu
+
+
+@pytest.mark.parametrize("family", ["ministral", "inkling"])
+def test_make_config_wires_in_training_dev_eval_invariants(tmp_path: Path, family: str) -> None:
+    data_dir = tmp_path / "data"
+    cfg = make_config(
+        family,
+        "dummy/model",
+        tmp_path / "run",
+        smoke=False,
+        data_dir=data_dir,
+        eval_steps=20,
+        report_to="none",
+    )
+    assert cfg["eval_strategy"] == "steps"
+    assert cfg["eval_steps"] == 20
+    assert cfg["eval_on_start"] is True
+    assert cfg["eval_dataset"] == [str(data_dir / "eval.jsonl")]
+    # Required by Halo's packed_rules.reject_unpackable_options and environmental_rules.reject_straddling_eval_groups.
+    assert cfg["per_device_eval_batch_size"] == 1
+    assert cfg["num_generations_eval"] == 1
+    assert cfg["dataloader_drop_last"] is False
+    assert cfg["eval_rollout_batch_size"] % cfg["num_generations_eval"] == 0
+    assert cfg["eval_rollout_batch_size"] <= cfg["max_concurrent_rollouts"]
+
+
+def test_make_config_auto_enables_wandb_only_when_key_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("WANDB_API_KEY", raising=False)
+    cfg_off = make_config("ministral", "dummy/model", tmp_path / "run_off", smoke=False)
+    assert cfg_off["report_to"] == "none"
+
+    monkeypatch.setenv("WANDB_API_KEY", "test-key")
+    cfg_on = make_config("ministral", "dummy/model", tmp_path / "run_on", smoke=False)
+    assert cfg_on["report_to"] == "wandb"
+
+
+def test_build_eval_namespace_matches_log_rca_contract(tmp_path: Path) -> None:
+    ns = build_eval_namespace(
+        dataset_path=tmp_path / "eval.jsonl",
+        cases_dir=tmp_path / "cases",
+        served_model="eval-adapter",
+        family="inkling",
+        output_path=tmp_path / "results.json",
+        trajectories_path=tmp_path / "trajectories.jsonl",
+        num_examples=50,
+        num_samples=2,
+        max_workers=16,
+    )
+    assert ns.env_type == "log_rca_clm"
+    assert ns.prompt_field == "question"
+    assert ns.answer_field == "answer"
+    assert ns.context_fields == ["case_id", "task_kind"]
+    assert ns.group_by == "source"
+    assert ns.id_field == "qid"
+    assert ns.max_tokens == 2048
+    assert ns.num_examples == 50
+    assert ns.num_samples == 2
+
+
+def test_build_eval_summary_aggregates_overall_and_dataset_buckets() -> None:
+    rows = [
+        {
+            "group": "ops-lite:sock-shop",
+            "id": "case_1",
+            "samples": [
+                {
+                    "reward": 1.0,
+                    "success": True,
+                    "stats": {"generations": 12, "tool_calls": 10, "completion_tokens": 2400, "length_capped": False},
+                }
+            ],
+        },
+        {
+            "group": "ops-lite:sock-shop",
+            "id": "case_2",
+            "samples": [
+                {
+                    "reward": 0.5,
+                    "success": False,
+                    "stats": {"generations": 20, "tool_calls": 18, "completion_tokens": 4200, "length_capped": True},
+                }
+            ],
+        },
+        {
+            "group": "logdx-ci:v2_holdout",
+            "id": "case_3",
+            "samples": [
+                {
+                    "reward": None,
+                    "success": None,
+                    "generation_error": "HTTP 500",
+                    "stats": {"generations": 1, "tool_calls": 0, "completion_tokens": 0, "length_capped": False},
+                }
+            ],
+        },
+    ]
+    summary = build_eval_summary(rows)
+    assert summary["overall"]["examples"] == 3
+    assert summary["overall"]["valid_samples"] == 2
+    assert summary["overall"]["generation_errors"] == 1
+    assert summary["overall"]["mean_reward"] == 0.75
+    assert summary["overall"]["success_rate"] == 0.5
+    assert summary["overall"]["mean_generations"] == 16.0
+    assert summary["overall"]["length_capped_rate"] == 0.5
+    assert summary["dataset:ops-lite"]["examples"] == 2
+    assert summary["dataset:logdx-ci"]["valid_samples"] == 0
+    assert summary["dataset:logdx-ci"]["generation_errors"] == 1
