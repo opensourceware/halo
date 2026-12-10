@@ -125,6 +125,11 @@ def make_config(
     report_to: str | None = None,
     ntrain: int | None = None,
     total_episodes: int | None = None,
+    steps_per_round: int = 1,
+    offload_checkpoints: bool = True,
+    zero3: bool = True,
+    save_steps: int | None = None,
+    attn_implementation: str | None = None,
     rollout_server_urls: Sequence[str] | None = None,
     rollout_group_port: int = 51216,
     rollout_group_host: str | None = None,
@@ -146,16 +151,18 @@ def make_config(
             f"({resolved_ntrain * num_generations})"
         )
     if resolved_total_episodes % resolved_ntrain != 0:
-        raise ValueError(
-            f"total_episodes ({resolved_total_episodes}) must be divisible by ntrain ({resolved_ntrain})"
-        )
+        raise ValueError(f"total_episodes ({resolved_total_episodes}) must be divisible by ntrain ({resolved_ntrain})")
     grad_accum = resolved_total_episodes // resolved_ntrain
     if grad_accum % num_generations != 0:
         raise ValueError(
             f"Per-rank trajectories ({grad_accum}) must be divisible by num_generations ({num_generations}); "
             f"environmental GRPO groups advantages per rank."
         )
-    per_rank_concurrency = grad_accum
+    if steps_per_round < 1:
+        raise ValueError(f"steps_per_round must be >= 1, got {steps_per_round}")
+    # One rollout round feeds steps_per_round optimizer steps, each over a disjoint grad_accum slice of it.
+    steps_per_generation = grad_accum * steps_per_round
+    per_rank_concurrency = steps_per_generation
     resolved_data = data_dir or (run / "data")
     resolved_report_to = (
         report_to if report_to is not None else ("wandb" if os.environ.get("WANDB_API_KEY") else "tensorboard")
@@ -171,7 +178,7 @@ def make_config(
         config.pop("packed_microbatch_tokens", None)
         config["max_train_row_tokens"] = 32768
         config["gradient_checkpointing_kwargs"] = {"use_reentrant": True, "offload": True}
-        config["loss_forward_importance_weights"] = True
+        config["loss_forward_importance_weights"] = steps_per_round == 1
     else:
         config = {
             "use_liger_kernel": False,
@@ -183,14 +190,16 @@ def make_config(
                 r".*language_model\.layers\.\d+\."
                 r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
             ),
-            # Full 16k context per turn row: offload layer checkpoints to host RAM; ZeRO-3 when multi-GPU.
-            "gradient_checkpointing_kwargs": {"use_reentrant": False, "offload": True},
+            "gradient_checkpointing_kwargs": {"use_reentrant": False, "offload": offload_checkpoints},
             "use_chunked_grpo_logprobs": True,
-            "loss_forward_importance_weights": True,
+            # The loss forward only holds the round-start policy when the round feeds one optimizer step.
+            "loss_forward_importance_weights": steps_per_round == 1,
             "max_train_row_tokens": 16384,
         }
         if resolved_ntrain > 1:
-            config["fsdp_reshard_after_forward"] = True
+            config["fsdp_reshard_after_forward"] = zero3
+        if attn_implementation:
+            config["attn_implementation"] = attn_implementation
 
     resolved_max_steps = (2 if smoke else -1) if max_steps is None else max_steps
     config.pop("test_size", None)
@@ -224,6 +233,7 @@ def make_config(
         enable_prefetch=not smoke,
         per_device_train_batch_size=1,
         gradient_accumulation_steps=grad_accum,
+        steps_per_generation=steps_per_generation,
         num_generations=num_generations,
         learning_rate=2e-5,
         beta=0.0,
@@ -237,7 +247,7 @@ def make_config(
         logging_first_step=True,
         log_phase_times=True,
         output_dir=str(run / "training"),
-        save_steps=2 if smoke else (resolved_max_steps if resolved_max_steps > 0 else 10),
+        save_steps=save_steps or (2 if smoke else (resolved_max_steps if resolved_max_steps > 0 else 10)),
         save_total_limit=2,
         save_only_model=smoke,
         save_completions=True,
@@ -283,6 +293,11 @@ def prepare_run(
     report_to: str | None = None,
     ntrain: int | None = None,
     total_episodes: int | None = None,
+    steps_per_round: int = 1,
+    offload_checkpoints: bool = True,
+    zero3: bool = True,
+    save_steps: int | None = None,
+    attn_implementation: str | None = None,
     data_dir: Path | None = None,
     adapter_dir: Path | None = None,
     dataset_cache_dir: Path | None = None,
@@ -334,6 +349,11 @@ def prepare_run(
         report_to=report_to,
         ntrain=ntrain,
         total_episodes=total_episodes,
+        steps_per_round=steps_per_round,
+        offload_checkpoints=offload_checkpoints,
+        zero3=zero3,
+        save_steps=save_steps,
+        attn_implementation=attn_implementation,
         rollout_server_urls=rollout_server_urls,
         rollout_group_port=rollout_group_port,
         rollout_group_host=rollout_group_host,
@@ -499,6 +519,11 @@ def _run_prepare_cli(argv: list[str]) -> None:
     parser.add_argument("--report-to", default=None)
     parser.add_argument("--ntrain", type=int, default=None)
     parser.add_argument("--total-episodes", type=int, default=None)
+    parser.add_argument("--steps-per-round", type=int, default=1)
+    parser.add_argument("--no-offload", dest="offload_checkpoints", action="store_false")
+    parser.add_argument("--zero2", dest="zero3", action="store_false")
+    parser.add_argument("--save-steps", type=int, default=None)
+    parser.add_argument("--attn-implementation", default=None)
     parser.add_argument("--data-dir", type=Path, default=None)
     parser.add_argument("--adapter-dir", type=Path, default=None)
     parser.add_argument("--dataset-cache-dir", type=Path, default=None)
@@ -518,6 +543,11 @@ def _run_prepare_cli(argv: list[str]) -> None:
         report_to=cli.report_to,
         ntrain=cli.ntrain,
         total_episodes=cli.total_episodes,
+        steps_per_round=cli.steps_per_round,
+        offload_checkpoints=cli.offload_checkpoints,
+        zero3=cli.zero3,
+        save_steps=cli.save_steps,
+        attn_implementation=cli.attn_implementation,
         data_dir=cli.data_dir,
         adapter_dir=cli.adapter_dir,
         dataset_cache_dir=cli.dataset_cache_dir,

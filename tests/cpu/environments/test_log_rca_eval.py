@@ -74,6 +74,30 @@ def test_saved_train_eval_dataset_loads_with_the_eval_rows_as_its_test_split(tmp
     assert loaded["test"]["case_id"] == rows["eval.jsonl"]
 
 
+def test_make_config_feeds_several_optimizer_steps_from_one_round_without_offload_under_zero2(tmp_path: Path) -> None:
+    cfg = make_config(
+        "ministral",
+        "dummy/model",
+        tmp_path / "run",
+        smoke=False,
+        ntrain=8,
+        total_episodes=64,
+        steps_per_round=2,
+        offload_checkpoints=False,
+        zero3=False,
+        save_steps=10,
+        attn_implementation="flash_attention_3",
+    )
+    assert cfg["gradient_accumulation_steps"] == 8
+    assert cfg["steps_per_generation"] == 16
+    assert cfg["max_concurrent_rollouts"] == 16
+    assert cfg["gradient_checkpointing_kwargs"]["offload"] is False
+    assert cfg["fsdp_reshard_after_forward"] is False
+    assert cfg["save_steps"] == 10
+    assert cfg["attn_implementation"] == "flash_attention_3"
+    assert cfg["loss_forward_importance_weights"] is False
+
+
 def test_make_config_defaults_to_tensorboard_and_auto_enables_wandb_when_key_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

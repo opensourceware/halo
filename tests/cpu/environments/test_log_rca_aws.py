@@ -115,6 +115,7 @@ def test_build_launch_plan_two_node_disaggregated_efa_16_h100() -> None:
         "http://10.0.1.20:8003",
     ]
     assert plan["efa_check_cmd"] is not None
+    assert "--attn-implementation flash_attention_3" in plan["prepare_cmd"][-1]
     assert "weight_sync_transport.py" in plan["efa_check_cmd"][-1]
     assert "--expect efa" in plan["efa_check_cmd"][-1]
 

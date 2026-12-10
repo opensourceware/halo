@@ -544,6 +544,11 @@ def build_prepare_argv(
     eval_steps: int | None = None,
     report_to: str | None = None,
     model_revision: str | None = None,
+    steps_per_round: int = 1,
+    offload_checkpoints: bool = True,
+    zero3: bool = True,
+    save_steps: int | None = None,
+    attn_implementation: str | None = None,
 ) -> list[str]:
     """Build ``python -u -m examples.grpo.environmental.log_rca.job --prepare-only ...`` argv."""
     argv = [
@@ -580,6 +585,16 @@ def build_prepare_argv(
         argv.extend(["--report-to", report_to])
     if model_revision:
         argv.extend(["--model-revision", model_revision])
+    if steps_per_round != 1:
+        argv.extend(["--steps-per-round", str(steps_per_round)])
+    if not offload_checkpoints:
+        argv.append("--no-offload")
+    if not zero3:
+        argv.append("--zero2")
+    if save_steps is not None:
+        argv.extend(["--save-steps", str(save_steps)])
+    if attn_implementation:
+        argv.extend(["--attn-implementation", attn_implementation])
     for url in rollout_server_urls:
         argv.extend(["--rollout-server-url", url])
     return argv
@@ -665,6 +680,11 @@ def build_launch_plan(
     docker_runtime: str | None = None,
     model_revision: str | None = None,
     skip_efa_check: bool = False,
+    steps_per_round: int = 1,
+    offload_checkpoints: bool = True,
+    zero3: bool = True,
+    save_steps: int | None = None,
+    attn_implementation: str | None = None,
 ) -> dict[str, Any]:
     """Compute a complete, deterministic launch plan (nodes, GPU slices, URLs, and container commands)."""
     if topology not in ("two-node", "single-node"):
@@ -726,6 +746,10 @@ def build_launch_plan(
     adapter_dir = f"{scratch_dir}/adapters/{run_id}"
     dataset_cache_dir = f"{scratch_dir}/runs/_dataset_cache"
 
+    resolved_attn = attn_implementation
+    if resolved_attn is None and family == "ministral" and gpu_arch == "hopper":
+        # Environmental GRPO defaults to mem-efficient SDPA on SM90; pin FA3 for 16k H100 training.
+        resolved_attn = "flash_attention_3"
     prepare_argv = build_prepare_argv(
         family=family,
         mode=mode,
@@ -743,6 +767,11 @@ def build_launch_plan(
         eval_steps=eval_steps,
         report_to=report_to,
         model_revision=model_revision,
+        steps_per_round=steps_per_round,
+        offload_checkpoints=offload_checkpoints,
+        zero3=zero3,
+        save_steps=save_steps,
+        attn_implementation=resolved_attn,
     )
     prepare_cmd = build_trainer_docker_command(
         container_name=f"{CONTAINER_PREFIX}-prep-{run_id}",
@@ -1282,6 +1311,11 @@ def cmd_launch(args: argparse.Namespace) -> None:
         docker_runtime=args.docker_runtime,
         model_revision=args.model_revision,
         skip_efa_check=args.skip_efa_check,
+        steps_per_round=args.steps_per_round,
+        offload_checkpoints=args.offload_checkpoints,
+        zero3=args.zero3,
+        save_steps=args.save_steps,
+        attn_implementation=args.attn_implementation,
     )
     if args.dry_run:
         placeholder_model = f"{scratch_dir}/hf/hub/models--{MODELS[args.family].replace('/', '--')}/snapshots/<rev>"
@@ -1719,6 +1753,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--s3-sync-interval", type=int, default=DEFAULT_S3_SYNC_INTERVAL_S)
     p_launch.add_argument("--server-ready-timeout", type=int, default=780)
     p_launch.add_argument("--skip-efa-check", action="store_true")
+    p_launch.add_argument(
+        "--steps-per-round", type=int, default=1, help="Optimizer steps each rollout round feeds."
+    )
+    p_launch.add_argument(
+        "--no-offload", dest="offload_checkpoints", action="store_false", help="Keep layer checkpoints in HBM."
+    )
+    p_launch.add_argument("--zero2", dest="zero3", action="store_false", help="FSDP2 ZeRO-2 instead of ZeRO-3.")
+    p_launch.add_argument("--save-steps", type=int, default=None)
+    p_launch.add_argument(
+        "--attn-implementation",
+        default=None,
+        help="Optional attention backend override (defaults to flash_attention_3 for ministral on Hopper).",
+    )
     p_launch.add_argument("--dry-run", action="store_true")
     p_launch.set_defaults(func=cmd_launch)
 
