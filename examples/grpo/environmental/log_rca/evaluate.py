@@ -161,10 +161,14 @@ def _prepare_served_artifact(
     return str(merged_out), None
 
 
-def _load_vllm_adapter(adapter_dir: Path, lora_name: str = EVAL_ADAPTER_NAME) -> None:
+def _load_vllm_adapter(
+    adapter_dir: Path, lora_name: str = EVAL_ADAPTER_NAME, *, base_url: str = "http://127.0.0.1:8000/v1"
+) -> None:
+    root = base_url.rstrip("/")
+    load_url = f"{root}/load_lora_adapter" if root.endswith("/v1") else f"{root}/v1/load_lora_adapter"
     payload = json.dumps({"lora_name": lora_name, "lora_path": str(adapter_dir)}).encode("utf-8")
     request = Request(
-        "http://127.0.0.1:8000/v1/load_lora_adapter",
+        load_url,
         data=payload,
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -172,6 +176,71 @@ def _load_vllm_adapter(adapter_dir: Path, lora_name: str = EVAL_ADAPTER_NAME) ->
     with urlopen(request, timeout=120) as response:
         if response.status != 200:
             raise RuntimeError(f"Failed to load adapter {adapter_dir}: HTTP {response.status}")
+
+
+def _wait_for_server_health(base_url: str, *, timeout_seconds: float = 780.0) -> None:
+    root = base_url.rstrip("/")
+    health_url = f"{root[:-3]}/health" if root.endswith("/v1") else f"{root}/health"
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"Eval vLLM server at {health_url} failed readiness within {timeout_seconds:.0f}s")
+        try:
+            with urlopen(health_url, timeout=3):
+                return
+        except (URLError, TimeoutError):
+            time.sleep(2)
+
+
+def prepare_eval(
+    family: str,
+    run: Path,
+    checkpoint: Path | None = None,
+    *,
+    context_mode: str = "rewrite_context",
+    num_examples: int = 0,
+    num_samples: int = 1,
+    work_dir: Path | None = None,
+    dataset_cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Stage eval split, snapshot base model, prepare merged/adapter artifact, and write ``sources.json``."""
+    run.mkdir(parents=True, exist_ok=False)
+    resolved_work = work_dir or (Path("/tmp/log_rca_eval") / run.name)
+    data_dir = resolved_work / "data"
+    shared_dataset_cache = dataset_cache_dir or (run.parent / "_dataset_cache" if run.parent.is_dir() else None)
+    split_manifest = build_pilot_split(data_dir, smoke=False, hf_cache_dir=shared_dataset_cache)
+    model_rev = HfApi().model_info(MODELS[family]).sha
+    base_model = snapshot_download(
+        MODELS[family],
+        revision=model_rev,
+        ignore_patterns=["consolidated*.safetensors"] if family == "ministral" else None,
+    )
+    served_path, inkling_adapter = _prepare_served_artifact(family, base_model, checkpoint, resolved_work)
+    served_model_name = EVAL_ADAPTER_NAME if inkling_adapter is not None else served_path
+    metadata = {
+        "family": family,
+        "base_model": MODELS[family],
+        "model_revision": model_rev,
+        "checkpoint": str(checkpoint) if checkpoint is not None else None,
+        "context_mode": context_mode,
+        "num_examples": num_examples,
+        "num_samples": num_samples,
+        "data_dir": str(data_dir),
+        "served_path": served_path,
+        "served_model_name": served_model_name,
+        "inkling_adapter": str(inkling_adapter) if inkling_adapter is not None else None,
+        "split": split_manifest,
+    }
+    (run / "sources.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    return metadata
+
+
+def _finalize_eval_summary(results_path: Path, run: Path) -> None:
+    raw_results = json.loads(results_path.read_text(encoding="utf-8"))
+    rows = raw_results["results"] if isinstance(raw_results, dict) and "results" in raw_results else raw_results
+    summary = build_eval_summary(rows)
+    (run / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    logging.info("Dev-set summary: %s", json.dumps(summary.get("overall", {})))
 
 
 def main(
@@ -183,30 +252,69 @@ def main(
     num_examples: int = 0,
     num_samples: int = 1,
     max_workers: int = 32,
+    work_dir: Path | None = None,
+    dataset_cache_dir: Path | None = None,
+    base_url: str | None = None,
+    served_model: str | None = None,
+    prepare_only: bool = False,
 ) -> None:
-    run.mkdir(parents=True, exist_ok=False)
     logging.info(
-        "Eval directory %s (family=%s, checkpoint=%s, num_examples=%s, num_samples=%s)",
+        "Eval directory %s (family=%s, checkpoint=%s, num_examples=%s, num_samples=%s, base_url=%s, prepare_only=%s)",
         run,
         family,
         checkpoint,
         num_examples,
         num_samples,
+        base_url,
+        prepare_only,
     )
 
-    work_dir = Path("/tmp/log_rca_eval") / run.name
-    data_dir = work_dir / "data"
-    shared_dataset_cache = run.parent / "_dataset_cache" if run.parent.is_dir() else None
-    split_manifest = build_pilot_split(data_dir, smoke=False, hf_cache_dir=shared_dataset_cache)
-    model_rev = HfApi().model_info(MODELS[family]).sha
-    base_model = snapshot_download(
-        MODELS[family],
-        revision=model_rev,
-        ignore_patterns=["consolidated*.safetensors"] if family == "ministral" else None,
-    )
+    sources_path = run / "sources.json"
+    if base_url is not None and sources_path.is_file():
+        metadata = json.loads(sources_path.read_text(encoding="utf-8"))
+    else:
+        metadata = prepare_eval(
+            family,
+            run,
+            checkpoint,
+            context_mode=context_mode,
+            num_examples=num_examples,
+            num_samples=num_samples,
+            work_dir=work_dir,
+            dataset_cache_dir=dataset_cache_dir,
+        )
+    if prepare_only:
+        logging.info("Prepared eval artifacts in %s (served_path=%s)", run, metadata["served_path"])
+        return
 
-    served_path, inkling_adapter = _prepare_served_artifact(family, base_model, checkpoint, work_dir)
-    served_model_name = EVAL_ADAPTER_NAME if inkling_adapter is not None else served_path
+    data_dir = Path(metadata["data_dir"])
+    served_path = str(metadata["served_path"])
+    inkling_adapter = Path(metadata["inkling_adapter"]) if metadata.get("inkling_adapter") else None
+    served_model_name = served_model or str(metadata["served_model_name"])
+    results_path = run / "results.json"
+    trajectories_path = run / "trajectories.jsonl"
+    register_environment("log_rca_clm", create_environment)
+
+    if base_url is not None:
+        _wait_for_server_health(base_url)
+        if inkling_adapter is not None:
+            _load_vllm_adapter(inkling_adapter, base_url=base_url)
+        eval_args = build_eval_namespace(
+            dataset_path=data_dir / "eval.jsonl",
+            cases_dir=data_dir / "cases",
+            served_model=served_model_name,
+            family=family,
+            output_path=results_path,
+            trajectories_path=trajectories_path,
+            context_mode=context_mode,
+            num_examples=num_examples,
+            num_samples=num_samples,
+            max_workers=max_workers,
+            base_url=base_url,
+        )
+        run_generic_env_eval(eval_args)
+        _finalize_eval_summary(results_path, run)
+        return
 
     nserve = 2 if family == "inkling" else 1
     devices = [d for d in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if d]
@@ -228,22 +336,6 @@ def main(
         server_env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "True"
     else:
         server_env["VLLM_USE_V2_MODEL_RUNNER"] = "1"
-
-    metadata = {
-        "family": family,
-        "base_model": MODELS[family],
-        "model_revision": model_rev,
-        "checkpoint": str(checkpoint) if checkpoint is not None else None,
-        "context_mode": context_mode,
-        "num_examples": num_examples,
-        "num_samples": num_samples,
-        "split": split_manifest,
-    }
-    (run / "sources.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-
-    results_path = run / "results.json"
-    trajectories_path = run / "trajectories.jsonl"
-    register_environment("log_rca_clm", create_environment)
 
     with (
         (run / "vllm.log").open("w") as log,
@@ -296,11 +388,7 @@ def main(
             except subprocess.TimeoutExpired:
                 server.kill()
 
-    raw_results = json.loads(results_path.read_text(encoding="utf-8"))
-    rows = raw_results["results"] if isinstance(raw_results, dict) and "results" in raw_results else raw_results
-    summary = build_eval_summary(rows)
-    (run / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    logging.info("Dev-set summary: %s", json.dumps(summary.get("overall", {})))
+    _finalize_eval_summary(results_path, run)
 
 
 if __name__ == "__main__":
@@ -313,6 +401,11 @@ if __name__ == "__main__":
     parser.add_argument("--num-examples", type=int, default=0)
     parser.add_argument("--num-samples", type=int, default=1)
     parser.add_argument("--max-workers", type=int, default=32)
+    parser.add_argument("--work-dir", type=Path, default=None)
+    parser.add_argument("--dataset-cache-dir", type=Path, default=None)
+    parser.add_argument("--base-url", default=None)
+    parser.add_argument("--served-model", default=None)
+    parser.add_argument("--prepare-only", action="store_true")
     cli = parser.parse_args()
     main(
         cli.family,
@@ -322,4 +415,9 @@ if __name__ == "__main__":
         num_examples=cli.num_examples,
         num_samples=cli.num_samples,
         max_workers=cli.max_workers,
+        work_dir=cli.work_dir,
+        dataset_cache_dir=cli.dataset_cache_dir,
+        base_url=cli.base_url,
+        served_model=cli.served_model,
+        prepare_only=cli.prepare_only,
     )

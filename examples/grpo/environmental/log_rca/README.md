@@ -19,6 +19,58 @@ Ground-truth files (`inject_time.txt`, `root_cause.txt`, `env.json`, `injection.
   2. `surgical_tools`: file-editing tools over `./context.md` (`write_context`, `append_context`, `edit_context`, `delete_context_lines`, `read_context`).
   3. `bash_context`: unfettered sandboxed Bash (`run_bash`) editing `./context.md` directly (e.g., `cat`, `printf`, `sed -i`, `awk`) with automatic symlink/size-cap/UTF-8 validation and reversion on violation.
 
+## Launch on AWS EC2 Capacity Block (`cr-0cde642c3152a035a`, 2x H100 Nodes)
+
+`aws_job.py` uses Python stdlib + `aws` CLI + `ssh` + `rsync` (no local PyTorch required) and runs separate official ECR Public Docker containers (`public.ecr.aws/whitecircle/halo:hopper-1.3.0` for training and `vllm-0.32.0-1.3.0` for serving) with AWS EFA or intra-node NVLink.
+
+- **Ministral-3-14B (16k context):** Runs natively on 2x H100 (`p5.48xlarge`) nodes with FSDP2 ZeRO-3 (`fsdp_reshard_after_forward=True`) + host-offloaded activation checkpointing (`max_train_row_tokens=16384`).
+  - `--topology two-node` (16x H100): Node 0 runs 8x H100 trainer (`8 prompts x 8 gens = 64` episodes/step); Node 1 runs 4x TP2 vLLM servers (or 8x TP1 with `--vllm-tp 1`) over 32-card AWS EFA (`rollout_sync_topology=auto` -> `single_group`).
+  - `--topology single-node` (8x H100/node): GPUs 0-3 run 4x H100 trainer (`4 prompts x 8 gens = 32` episodes/step) and GPUs 4-7 run 2x TP2 vLLM servers on localhost NVLink — lets you run two CLM arms in parallel across `--node-index 0` and `--node-index 1`.
+- **Inkling-2-Small (32k context):** Requires Blackwell B200/B300 GPUs (`--gpu-arch blackwell`) because 80 GiB H100s cannot fit the EP=8 frozen NVFP4/MXFP8 weights + FSDP gather + dequant + 32k activations, and `vllm-0.1.dev25249` NVFP4 kernels target SM100+.
+
+```bash
+# 1. Inspect the Capacity Block reservation (auto-reads instance type, AZ, and active window)
+python3 examples/grpo/environmental/log_rca/aws_job.py inspect \
+  --reservation-id cr-0cde642c3152a035a --region <aws-region>
+
+# 2a. Provision 2x p5.48xlarge nodes into the Capacity Block (add --dry-run to preview first)
+python3 examples/grpo/environmental/log_rca/aws_job.py provision \
+  --reservation-id cr-0cde642c3152a035a --region <aws-region> \
+  --subnet-id <subnet-in-cb-az> --security-group-id <sg-allowing-ssh-and-intra-sg-all> \
+  --key-name <ec2-key-name> --ssh-key ~/.ssh/<key>.pem \
+  --iam-instance-profile <optional-s3-profile> --associate-public-ip
+
+# 2b. Or, if the 2 nodes are already launched via AWS Console, write aws_capacity_block_cluster.json:
+python3 examples/grpo/environmental/log_rca/aws_job.py discover \
+  --reservation-id cr-0cde642c3152a035a --region <aws-region> --ssh-key ~/.ssh/<key>.pem
+
+# 3. Sync repo, verify NVIDIA driver / NVLink / EFA / NVMe scratch, pull ECR images, and prefetch weights
+python3 examples/grpo/environmental/log_rca/aws_job.py bootstrap \
+  --family ministral --env-file .env --prefetch-model
+
+# 4a. Launch 2-node (16x H100) EFA disaggregated run (add --dry-run to inspect Docker commands first)
+python3 examples/grpo/environmental/log_rca/aws_job.py launch \
+  --topology two-node --family ministral --mode train \
+  --context-mode surgical_tools --eval-steps 20 \
+  --remote-env-file /home/ubuntu/halo-private/.env \
+  --s3-uri s3://<your-bucket>/halo-log-rca
+
+# 4b. Or run two CLM arms in parallel (1x 8-GPU H100 node per arm)
+python3 examples/grpo/environmental/log_rca/aws_job.py launch \
+  --topology single-node --node-index 0 --family ministral --mode train \
+  --context-mode surgical_tools --eval-steps 20 --s3-uri s3://<your-bucket>/halo-log-rca
+python3 examples/grpo/environmental/log_rca/aws_job.py launch \
+  --topology single-node --node-index 1 --family ministral --mode train \
+  --context-mode bash_context --eval-steps 20 --s3-uri s3://<your-bucket>/halo-log-rca
+
+# 5. Standalone held-out dev-set eval (base or trained checkpoint) & final S3 sync before block ends
+python3 examples/grpo/environmental/log_rca/aws_job.py eval \
+  --node-index 0 --family ministral --context-mode surgical_tools \
+  --checkpoint /opt/dlami/nvme/runs/<run-id>/training/checkpoint-20 \
+  --s3-uri s3://<your-bucket>/halo-log-rca-eval
+python3 examples/grpo/environmental/log_rca/aws_job.py stop --s3-uri s3://<your-bucket>/halo-log-rca
+```
+
 ## Launch on Modal
 
 ```bash
@@ -50,5 +102,6 @@ python -m pytest -q \
   tests/cpu/environments/test_log_rca_datasets.py \
   tests/cpu/environments/test_log_rca_clm.py \
   tests/cpu/environments/test_log_rca_eval.py \
+  tests/cpu/environments/test_log_rca_aws.py \
   tests/cpu/grpo/test_log_rca_clm_rows.py
 ```

@@ -1,5 +1,6 @@
-"""Run Track 1 (Logs + Code) editable-context GRPO inside one Modal allocation."""
+"""Run Track 1 (Logs + Code) editable-context GRPO (single-container Modal or prepare-only for AWS Docker)."""
 
+import argparse
 import json
 import logging
 import os
@@ -7,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -109,16 +111,32 @@ def make_config(
     eval_steps: int | None = None,
     report_to: str | None = None,
     ntrain: int | None = None,
+    total_episodes: int | None = None,
+    rollout_server_urls: Sequence[str] | None = None,
+    rollout_group_port: int = 51216,
+    rollout_group_host: str | None = None,
+    rollout_sync_topology: str | None = None,
 ) -> dict:
     """Build Halo environmental GRPO recipe for Track 1 log/RCA CLM training."""
     inkling = family == "inkling"
     resolved_ntrain = ntrain if ntrain is not None else (4 if inkling else (1 if smoke else 2))
-    # Train batch: 4 prompts x 8 generations = 32 episodes/step; smoke: at least 1 group of 4 per trainer rank.
+    # Train batch: 4 prompts x 8 generations = 32 episodes/step (or caller override); smoke: >=1 group of 4/rank.
     num_generations = 4 if smoke else 8
-    total_episodes = max(8, resolved_ntrain * num_generations) if smoke else max(32, resolved_ntrain * num_generations)
-    if total_episodes % resolved_ntrain != 0:
-        raise ValueError(f"total_episodes ({total_episodes}) must be divisible by ntrain ({resolved_ntrain})")
-    grad_accum = total_episodes // resolved_ntrain
+    resolved_total_episodes = (
+        total_episodes
+        if total_episodes is not None
+        else (max(8, resolved_ntrain * num_generations) if smoke else max(32, resolved_ntrain * num_generations))
+    )
+    if resolved_total_episodes < resolved_ntrain * num_generations:
+        raise ValueError(
+            f"total_episodes ({resolved_total_episodes}) must be at least ntrain * num_generations "
+            f"({resolved_ntrain * num_generations})"
+        )
+    if resolved_total_episodes % resolved_ntrain != 0:
+        raise ValueError(
+            f"total_episodes ({resolved_total_episodes}) must be divisible by ntrain ({resolved_ntrain})"
+        )
+    grad_accum = resolved_total_episodes // resolved_ntrain
     if grad_accum % num_generations != 0:
         raise ValueError(
             f"Per-rank trajectories ({grad_accum}) must be divisible by num_generations ({num_generations}); "
@@ -215,6 +233,18 @@ def make_config(
         data_seed=42,
         eval_strategy="no",
     )
+    if rollout_server_urls:
+        # Omit per-entry group_port so rollout_sync_topology='auto' can form a single broadcast NCCL group.
+        server_configs = [
+            {"url": url, **({"group_host": rollout_group_host} if rollout_group_host else {})}
+            for url in rollout_server_urls
+        ]
+        config.pop("rollout_server_url", None)
+        config["rollout_server_configs"] = server_configs
+        config["rollout_group_port"] = rollout_group_port
+        config["rollout_sync_topology"] = rollout_sync_topology or (
+            "auto" if len(server_configs) >= 2 else "per_server"
+        )
     if eval_steps is not None and eval_steps > 0 and not smoke:
         config.update(
             eval_dataset=[str(resolved_data / "eval.jsonl")],
@@ -229,6 +259,76 @@ def make_config(
     return config
 
 
+def prepare_run(
+    family: str,
+    mode: str,
+    run: Path,
+    *,
+    context_mode: str = "rewrite_context",
+    max_steps: int | None = None,
+    eval_steps: int | None = None,
+    report_to: str | None = None,
+    ntrain: int | None = None,
+    total_episodes: int | None = None,
+    data_dir: Path | None = None,
+    adapter_dir: Path | None = None,
+    dataset_cache_dir: Path | None = None,
+    model_revision: str | None = None,
+    rollout_server_urls: Sequence[str] | None = None,
+    rollout_group_port: int = 51216,
+    rollout_group_host: str | None = None,
+    rollout_sync_topology: str | None = None,
+) -> tuple[str, Path, dict]:
+    """Stage dataset split, snapshot model weights, and write ``sources.json`` and ``recipe.yaml``."""
+    run.mkdir(parents=True, exist_ok=False)
+    smoke = mode == "smoke"
+    local_data_dir = data_dir or (Path("/tmp/log_rca_data") / run.name)
+    local_adapter_dir = adapter_dir or (Path("/tmp/log_rca_adapters") / run.name)
+    shared_dataset_cache = dataset_cache_dir or (run.parent / "_dataset_cache" if run.parent.is_dir() else None)
+    split_manifest = build_pilot_split(local_data_dir, smoke=smoke, hf_cache_dir=shared_dataset_cache)
+    audit_data_dir = run / "data"
+    audit_data_dir.mkdir(exist_ok=True)
+    for meta_name in ("train.jsonl", "eval.jsonl", "split_manifest.json"):
+        src_meta = local_data_dir / meta_name
+        if src_meta.is_file():
+            shutil.copy2(src_meta, audit_data_dir / meta_name)
+    resolved_rev = model_revision or HfApi().model_info(MODELS[family]).sha
+    model = snapshot_download(
+        MODELS[family],
+        revision=resolved_rev,
+        ignore_patterns=["consolidated*.safetensors"] if family == "ministral" else None,
+    )
+    sources = {
+        "model": MODELS[family],
+        "model_revision": resolved_rev,
+        "model_path": model,
+        "context_mode": context_mode,
+        "split": split_manifest,
+    }
+    (run / "sources.json").write_text(json.dumps(sources, indent=2), encoding="utf-8")
+    config = make_config(
+        family,
+        model,
+        run,
+        smoke,
+        context_mode=context_mode,
+        max_steps=max_steps,
+        data_dir=local_data_dir,
+        adapter_dir=local_adapter_dir,
+        eval_steps=eval_steps,
+        report_to=report_to,
+        ntrain=ntrain,
+        total_episodes=total_episodes,
+        rollout_server_urls=rollout_server_urls,
+        rollout_group_port=rollout_group_port,
+        rollout_group_host=rollout_group_host,
+        rollout_sync_topology=rollout_sync_topology,
+    )
+    recipe = run / "recipe.yaml"
+    recipe.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    return model, recipe, sources
+
+
 def main(
     family: str,
     mode: str,
@@ -239,7 +339,6 @@ def main(
     train_gpus: int | None = None,
     serve_gpus: int | None = None,
 ) -> None:
-    run.mkdir(parents=True, exist_ok=False)
     smoke = mode == "smoke"
     inkling = family == "inkling"
     ntrain = train_gpus if train_gpus is not None else (4 if inkling else (1 if smoke else 2))
@@ -254,46 +353,16 @@ def main(
         ntrain,
         nserve,
     )
-
     # Stage case files and runtime LoRA adapters on local NVMe instead of network volume to avoid FUSE stalls.
-    local_data_dir = Path("/tmp/log_rca_data") / run.name
-    local_adapter_dir = Path("/tmp/log_rca_adapters") / run.name
-    shared_dataset_cache = run.parent / "_dataset_cache" if run.parent.is_dir() else None
-    split_manifest = build_pilot_split(local_data_dir, smoke=smoke, hf_cache_dir=shared_dataset_cache)
-    audit_data_dir = run / "data"
-    audit_data_dir.mkdir(exist_ok=True)
-    for meta_name in ("train.jsonl", "eval.jsonl", "split_manifest.json"):
-        src_meta = local_data_dir / meta_name
-        if src_meta.is_file():
-            shutil.copy2(src_meta, audit_data_dir / meta_name)
-    model_rev = HfApi().model_info(MODELS[family]).sha
-    sources = {
-        "model": MODELS[family],
-        "model_revision": model_rev,
-        "context_mode": context_mode,
-        "split": split_manifest,
-    }
-    (run / "sources.json").write_text(json.dumps(sources, indent=2), encoding="utf-8")
-
-    model = snapshot_download(
-        MODELS[family],
-        revision=model_rev,
-        ignore_patterns=["consolidated*.safetensors"] if family == "ministral" else None,
-    )
-    config = make_config(
+    model, recipe, _ = prepare_run(
         family,
-        model,
+        mode,
         run,
-        smoke,
         context_mode=context_mode,
         max_steps=max_steps,
-        data_dir=local_data_dir,
-        adapter_dir=local_adapter_dir,
         eval_steps=eval_steps,
         ntrain=ntrain,
     )
-    recipe = run / "recipe.yaml"
-    recipe.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
 
     expected_gpus = ntrain + nserve
     devices = [d for d in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if d]
@@ -402,20 +471,67 @@ def main(
         verify_engine_edit(run, tokenizer.decode)
 
 
+def _run_prepare_cli(argv: list[str]) -> None:
+    """CLI entrypoint for ``--prepare-only`` used by multi-container AWS Docker launches."""
+    parser = argparse.ArgumentParser(description="Stage Track 1 log/RCA dataset, model snapshot, and recipe.yaml.")
+    parser.add_argument("--prepare-only", action="store_true", required=True)
+    parser.add_argument("family", choices=("ministral", "inkling"))
+    parser.add_argument("mode", choices=("smoke", "train"))
+    parser.add_argument("run", type=Path)
+    parser.add_argument("--context-mode", default="rewrite_context")
+    parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--eval-steps", type=int, default=None)
+    parser.add_argument("--report-to", default=None)
+    parser.add_argument("--ntrain", type=int, default=None)
+    parser.add_argument("--total-episodes", type=int, default=None)
+    parser.add_argument("--data-dir", type=Path, default=None)
+    parser.add_argument("--adapter-dir", type=Path, default=None)
+    parser.add_argument("--dataset-cache-dir", type=Path, default=None)
+    parser.add_argument("--model-revision", default=None)
+    parser.add_argument("--rollout-server-url", action="append", dest="rollout_server_urls", default=None)
+    parser.add_argument("--rollout-group-port", type=int, default=51216)
+    parser.add_argument("--rollout-group-host", default=None)
+    parser.add_argument("--rollout-sync-topology", default=None)
+    cli = parser.parse_args(argv)
+    model, recipe, sources = prepare_run(
+        cli.family,
+        cli.mode,
+        cli.run,
+        context_mode=cli.context_mode,
+        max_steps=cli.max_steps,
+        eval_steps=cli.eval_steps,
+        report_to=cli.report_to,
+        ntrain=cli.ntrain,
+        total_episodes=cli.total_episodes,
+        data_dir=cli.data_dir,
+        adapter_dir=cli.adapter_dir,
+        dataset_cache_dir=cli.dataset_cache_dir,
+        model_revision=cli.model_revision,
+        rollout_server_urls=cli.rollout_server_urls,
+        rollout_group_port=cli.rollout_group_port,
+        rollout_group_host=cli.rollout_group_host,
+        rollout_sync_topology=cli.rollout_sync_topology,
+    )
+    logging.info("Prepared recipe %s (model=%s, rev=%s)", recipe, model, sources["model_revision"])
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    mode_arg = sys.argv[4] if len(sys.argv) > 4 else "rewrite_context"
-    steps_arg = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] not in ("", "none", "None") else None
-    eval_steps_arg = int(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] not in ("", "none", "None") else None
-    train_gpus_arg = int(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7] not in ("", "none", "None") else None
-    serve_gpus_arg = int(sys.argv[8]) if len(sys.argv) > 8 and sys.argv[8] not in ("", "none", "None") else None
-    main(
-        sys.argv[1],
-        sys.argv[2],
-        Path(sys.argv[3]),
-        context_mode=mode_arg,
-        max_steps=steps_arg,
-        eval_steps=eval_steps_arg,
-        train_gpus=train_gpus_arg,
-        serve_gpus=serve_gpus_arg,
-    )
+    if "--prepare-only" in sys.argv[1:]:
+        _run_prepare_cli(sys.argv[1:])
+    else:
+        mode_arg = sys.argv[4] if len(sys.argv) > 4 else "rewrite_context"
+        steps_arg = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] not in ("", "none", "None") else None
+        eval_steps_arg = int(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] not in ("", "none", "None") else None
+        train_gpus_arg = int(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7] not in ("", "none", "None") else None
+        serve_gpus_arg = int(sys.argv[8]) if len(sys.argv) > 8 and sys.argv[8] not in ("", "none", "None") else None
+        main(
+            sys.argv[1],
+            sys.argv[2],
+            Path(sys.argv[3]),
+            context_mode=mode_arg,
+            max_steps=steps_arg,
+            eval_steps=eval_steps_arg,
+            train_gpus=train_gpus_arg,
+            serve_gpus=serve_gpus_arg,
+        )

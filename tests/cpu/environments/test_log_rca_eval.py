@@ -73,6 +73,32 @@ def test_make_config_defaults_to_tensorboard_and_auto_enables_wandb_when_key_set
     assert cfg_wandb["report_to"] == "wandb"
 
 
+def test_make_config_multi_server_rollout_configs_for_aws_efa(tmp_path: Path) -> None:
+    urls = [f"http://10.0.1.20:{8000 + i}" for i in range(4)]
+    cfg = make_config(
+        "ministral",
+        "dummy/model",
+        tmp_path / "run_aws",
+        smoke=False,
+        ntrain=8,
+        total_episodes=64,
+        rollout_server_urls=urls,
+        rollout_group_port=51216,
+        rollout_group_host="10.0.1.10",
+        report_to="tensorboard",
+    )
+    assert "rollout_server_url" not in cfg
+    assert cfg["rollout_group_port"] == 51216
+    assert cfg["rollout_sync_topology"] == "auto"
+    assert cfg["rollout_server_configs"] == [{"url": u, "group_host": "10.0.1.10"} for u in urls]
+    assert all("group_port" not in entry for entry in cfg["rollout_server_configs"])
+    assert cfg["gradient_accumulation_steps"] == 8
+    assert cfg["num_generations"] == 8
+    assert cfg["max_train_row_tokens"] == 16384
+    assert cfg["fsdp_reshard_after_forward"] is True
+    assert cfg["gradient_checkpointing_kwargs"] == {"use_reentrant": False, "offload": True}
+
+
 def test_build_eval_namespace_matches_log_rca_contract(tmp_path: Path) -> None:
     ns = build_eval_namespace(
         dataset_path=tmp_path / "eval.jsonl",
