@@ -75,7 +75,7 @@ def build_eval_namespace(
     num_examples: int = 0,
     num_samples: int = 1,
     max_workers: int = 32,
-    max_turns: int = 100,
+    max_turns: int = 50,
     base_url: str = "http://127.0.0.1:8000/v1",
 ) -> argparse.Namespace:
     """Build the ``argparse.Namespace`` consumed by ``halo.entrypoints.generic_env_eval.run_generic_env_eval``."""
@@ -252,6 +252,7 @@ def main(
     num_examples: int = 0,
     num_samples: int = 1,
     max_workers: int = 32,
+    max_turns: int = 50,
     work_dir: Path | None = None,
     dataset_cache_dir: Path | None = None,
     base_url: str | None = None,
@@ -310,6 +311,7 @@ def main(
             num_examples=num_examples,
             num_samples=num_samples,
             max_workers=max_workers,
+            max_turns=max_turns,
             base_url=base_url,
         )
         run_generic_env_eval(eval_args)
@@ -378,6 +380,7 @@ def main(
                 num_examples=num_examples,
                 num_samples=num_samples,
                 max_workers=max_workers,
+                max_turns=max_turns,
             )
             run_generic_env_eval(eval_args)
         finally:
@@ -401,6 +404,7 @@ if __name__ == "__main__":
     parser.add_argument("--num-examples", type=int, default=0)
     parser.add_argument("--num-samples", type=int, default=1)
     parser.add_argument("--max-workers", type=int, default=32)
+    parser.add_argument("--max-turns", type=int, default=50)
     parser.add_argument("--work-dir", type=Path, default=None)
     parser.add_argument("--dataset-cache-dir", type=Path, default=None)
     parser.add_argument("--base-url", default=None)
@@ -415,6 +419,7 @@ if __name__ == "__main__":
         num_examples=cli.num_examples,
         num_samples=cli.num_samples,
         max_workers=cli.max_workers,
+        max_turns=cli.max_turns,
         work_dir=cli.work_dir,
         dataset_cache_dir=cli.dataset_cache_dir,
         base_url=cli.base_url,

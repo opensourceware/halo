@@ -119,12 +119,14 @@ def make_config(
     smoke: bool,
     context_mode: str = "rewrite_context",
     max_steps: int | None = None,
+    max_turns: int | None = None,
     data_dir: Path | None = None,
     adapter_dir: Path | None = None,
     eval_steps: int | None = None,
     report_to: str | None = None,
     ntrain: int | None = None,
     total_episodes: int | None = None,
+    num_generations: int | None = None,
     steps_per_round: int = 1,
     offload_checkpoints: bool = True,
     zero3: bool = True,
@@ -138,28 +140,37 @@ def make_config(
     """Build Halo environmental GRPO recipe for Track 1 log/RCA CLM training."""
     inkling = family == "inkling"
     resolved_ntrain = ntrain if ntrain is not None else (4 if inkling else (1 if smoke else 2))
-    # Train batch: 4 prompts x 8 generations = 32 episodes/step (or caller override); smoke: >=1 group of 4/rank.
-    num_generations = 4 if smoke else 8
+    # Train batch: default 8 generations/prompt (or caller override); smoke: 4 generations/prompt.
+    resolved_num_generations = num_generations if num_generations is not None else (4 if smoke else 8)
+    if resolved_num_generations < 2:
+        raise ValueError(f"num_generations must be >= 2 for GRPO advantage grouping, got {resolved_num_generations}")
     resolved_total_episodes = (
         total_episodes
         if total_episodes is not None
-        else (max(8, resolved_ntrain * num_generations) if smoke else max(32, resolved_ntrain * num_generations))
+        else (
+            max(8, resolved_ntrain * resolved_num_generations)
+            if smoke
+            else max(32, resolved_ntrain * resolved_num_generations)
+        )
     )
-    if resolved_total_episodes < resolved_ntrain * num_generations:
+    if resolved_total_episodes < resolved_ntrain * resolved_num_generations:
         raise ValueError(
             f"total_episodes ({resolved_total_episodes}) must be at least ntrain * num_generations "
-            f"({resolved_ntrain * num_generations})"
+            f"({resolved_ntrain * resolved_num_generations})"
         )
     if resolved_total_episodes % resolved_ntrain != 0:
         raise ValueError(f"total_episodes ({resolved_total_episodes}) must be divisible by ntrain ({resolved_ntrain})")
     grad_accum = resolved_total_episodes // resolved_ntrain
-    if grad_accum % num_generations != 0:
+    if grad_accum % resolved_num_generations != 0:
         raise ValueError(
-            f"Per-rank trajectories ({grad_accum}) must be divisible by num_generations ({num_generations}); "
+            f"Per-rank trajectories ({grad_accum}) must be divisible by num_generations ({resolved_num_generations}); "
             f"environmental GRPO groups advantages per rank."
         )
     if steps_per_round < 1:
         raise ValueError(f"steps_per_round must be >= 1, got {steps_per_round}")
+    if max_turns is not None and max_turns < 1:
+        raise ValueError(f"max_turns must be >= 1, got {max_turns}")
+    resolved_max_turns = max_turns if max_turns is not None else ((25 if inkling else 45) if smoke else 50)
     # One rollout round feeds steps_per_round optimizer steps, each over a disjoint grad_accum slice of it.
     steps_per_generation = grad_accum * steps_per_round
     per_rank_concurrency = steps_per_generation
@@ -211,8 +222,8 @@ def make_config(
         context_fields=["case_id", "task_kind"],
         max_prompt_length=1024,
         environment_type="log_rca_clm",
-        # OpenRCA rca_agent uses max_step=25 x max_turn=5 (up to 125 turns); OpenResearcher p95-p99 tail is 100+.
-        max_turns=(25 if inkling else 45) if smoke else 100,
+        # Empirically covers p95 of solved RCAEval+synthetic trajectories and matches OpenRCA 2.0's 50-turn target.
+        max_turns=resolved_max_turns,
         environment_kwargs={
             "cases_dir": str(resolved_data / "cases"),
             "context_mode": context_mode,
@@ -234,7 +245,7 @@ def make_config(
         per_device_train_batch_size=1,
         gradient_accumulation_steps=grad_accum,
         steps_per_generation=steps_per_generation,
-        num_generations=num_generations,
+        num_generations=resolved_num_generations,
         learning_rate=2e-5,
         beta=0.0,
         warmup_steps=0,
@@ -289,10 +300,12 @@ def prepare_run(
     *,
     context_mode: str = "rewrite_context",
     max_steps: int | None = None,
+    max_turns: int | None = None,
     eval_steps: int | None = None,
     report_to: str | None = None,
     ntrain: int | None = None,
     total_episodes: int | None = None,
+    num_generations: int | None = None,
     steps_per_round: int = 1,
     offload_checkpoints: bool = True,
     zero3: bool = True,
@@ -343,12 +356,14 @@ def prepare_run(
         smoke,
         context_mode=context_mode,
         max_steps=max_steps,
+        max_turns=max_turns,
         data_dir=local_data_dir,
         adapter_dir=local_adapter_dir,
         eval_steps=eval_steps,
         report_to=report_to,
         ntrain=ntrain,
         total_episodes=total_episodes,
+        num_generations=num_generations,
         steps_per_round=steps_per_round,
         offload_checkpoints=offload_checkpoints,
         zero3=zero3,
@@ -373,17 +388,20 @@ def main(
     eval_steps: int | None = None,
     train_gpus: int | None = None,
     serve_gpus: int | None = None,
+    *,
+    max_turns: int | None = None,
 ) -> None:
     smoke = mode == "smoke"
     inkling = family == "inkling"
     ntrain = train_gpus if train_gpus is not None else (4 if inkling else (1 if smoke else 2))
     nserve = serve_gpus if serve_gpus is not None else (2 if (inkling and smoke) else (4 if inkling else ntrain))
     logging.info(
-        "Run directory %s (mode=%s, context_mode=%s, max_steps=%s, eval_steps=%s, ntrain=%d, nserve=%d)",
+        "Run directory %s (mode=%s, context_mode=%s, max_steps=%s, max_turns=%s, eval_steps=%s, ntrain=%d, nserve=%d)",
         run,
         mode,
         context_mode,
         max_steps,
+        max_turns,
         eval_steps,
         ntrain,
         nserve,
@@ -395,6 +413,7 @@ def main(
         run,
         context_mode=context_mode,
         max_steps=max_steps,
+        max_turns=max_turns,
         eval_steps=eval_steps,
         ntrain=ntrain,
     )
@@ -515,10 +534,12 @@ def _run_prepare_cli(argv: list[str]) -> None:
     parser.add_argument("run", type=Path)
     parser.add_argument("--context-mode", default="rewrite_context")
     parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--max-turns", type=int, default=None)
     parser.add_argument("--eval-steps", type=int, default=None)
     parser.add_argument("--report-to", default=None)
     parser.add_argument("--ntrain", type=int, default=None)
     parser.add_argument("--total-episodes", type=int, default=None)
+    parser.add_argument("--num-generations", type=int, default=None)
     parser.add_argument("--steps-per-round", type=int, default=1)
     parser.add_argument("--no-offload", dest="offload_checkpoints", action="store_false")
     parser.add_argument("--zero2", dest="zero3", action="store_false")
@@ -539,10 +560,12 @@ def _run_prepare_cli(argv: list[str]) -> None:
         cli.run,
         context_mode=cli.context_mode,
         max_steps=cli.max_steps,
+        max_turns=cli.max_turns,
         eval_steps=cli.eval_steps,
         report_to=cli.report_to,
         ntrain=cli.ntrain,
         total_episodes=cli.total_episodes,
+        num_generations=cli.num_generations,
         steps_per_round=cli.steps_per_round,
         offload_checkpoints=cli.offload_checkpoints,
         zero3=cli.zero3,

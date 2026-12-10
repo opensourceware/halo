@@ -549,6 +549,8 @@ def build_prepare_argv(
     zero3: bool = True,
     save_steps: int | None = None,
     attn_implementation: str | None = None,
+    max_turns: int | None = None,
+    num_generations: int | None = None,
 ) -> list[str]:
     """Build ``python -u -m examples.grpo.environmental.log_rca.job --prepare-only ...`` argv."""
     argv = [
@@ -579,6 +581,10 @@ def build_prepare_argv(
         argv.extend(["--rollout-group-host", rollout_group_host])
     if max_steps is not None:
         argv.extend(["--max-steps", str(max_steps)])
+    if max_turns is not None:
+        argv.extend(["--max-turns", str(max_turns)])
+    if num_generations is not None:
+        argv.extend(["--num-generations", str(num_generations)])
     if eval_steps is not None and eval_steps > 0:
         argv.extend(["--eval-steps", str(eval_steps)])
     if report_to:
@@ -668,7 +674,9 @@ def build_launch_plan(
     serve_gpus: int | None = None,
     vllm_tp: int | None = None,
     total_episodes: int | None = None,
+    num_generations: int | None = None,
     max_steps: int | None = None,
+    max_turns: int | None = None,
     eval_steps: int | None = None,
     report_to: str | None = None,
     group_port: int = DEFAULT_GROUP_PORT,
@@ -695,7 +703,9 @@ def build_launch_plan(
     repo_dir = resolve_remote_repo_dir(cluster.remote_repo_dir, cluster.ssh_user)
 
     smoke = mode == "smoke"
-    num_generations = 4 if smoke else 8
+    resolved_num_generations = num_generations if num_generations is not None else (4 if smoke else 8)
+    if resolved_num_generations < 2:
+        raise ValueError(f"num_generations must be >= 2 for GRPO advantage grouping, got {resolved_num_generations}")
     if topology == "two-node":
         if len(cluster.nodes) < 2:
             raise ValueError(f"two-node topology requires at least 2 nodes in cluster, found {len(cluster.nodes)}")
@@ -737,7 +747,11 @@ def build_launch_plan(
     resolved_total_episodes = (
         total_episodes
         if total_episodes is not None
-        else (max(8, resolved_ntrain * num_generations) if smoke else max(32, resolved_ntrain * num_generations))
+        else (
+            max(8, resolved_ntrain * resolved_num_generations)
+            if smoke
+            else max(32, resolved_ntrain * resolved_num_generations)
+        )
     )
     server_urls = [f"http://{server_url_host}:{vllm_port_base + idx}" for idx in range(len(gpu_slices))]
 
@@ -764,6 +778,8 @@ def build_launch_plan(
         rollout_group_port=group_port,
         rollout_group_host=rollout_group_host,
         max_steps=max_steps,
+        max_turns=max_turns,
+        num_generations=num_generations,
         eval_steps=eval_steps,
         report_to=report_to,
         model_revision=model_revision,
@@ -1299,7 +1315,9 @@ def cmd_launch(args: argparse.Namespace) -> None:
         serve_gpus=args.serve_gpus,
         vllm_tp=args.vllm_tp,
         total_episodes=args.total_episodes,
+        num_generations=args.num_generations,
         max_steps=args.max_steps,
+        max_turns=args.max_turns,
         eval_steps=args.eval_steps,
         report_to=args.report_to,
         group_port=args.group_port,
@@ -1739,7 +1757,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--serve-gpus", type=int, default=None)
     p_launch.add_argument("--vllm-tp", type=int, default=None, help="TP per vLLM server (default: 2).")
     p_launch.add_argument("--total-episodes", type=int, default=None, help="Total episodes/step across trainer ranks.")
+    p_launch.add_argument(
+        "--num-generations", type=int, default=None, help="Rollouts per prompt group (default: 8 train, 4 smoke)."
+    )
     p_launch.add_argument("--max-steps", type=int, default=None)
+    p_launch.add_argument("--max-turns", type=int, default=None, help="Max assistant turns/episode (default: 50).")
     p_launch.add_argument("--eval-steps", type=int, default=None)
     p_launch.add_argument("--report-to", choices=("tensorboard", "wandb", "none"), default=None)
     p_launch.add_argument("--group-port", type=int, default=DEFAULT_GROUP_PORT)

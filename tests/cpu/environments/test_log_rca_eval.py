@@ -96,6 +96,19 @@ def test_make_config_feeds_several_optimizer_steps_from_one_round_without_offloa
     assert cfg["save_steps"] == 10
     assert cfg["attn_implementation"] == "flash_attention_3"
     assert cfg["loss_forward_importance_weights"] is False
+    assert cfg["max_turns"] == 50
+
+    override = make_config(
+        "ministral", "dummy/model", tmp_path / "run_mt", smoke=False, ntrain=8, num_generations=4, max_turns=35
+    )
+    assert override["max_turns"] == 35
+    assert override["num_generations"] == 4
+    assert override["gradient_accumulation_steps"] == 4
+    assert override["steps_per_generation"] == 4
+    with pytest.raises(ValueError, match="max_turns"):
+        make_config("ministral", "dummy/model", tmp_path / "run_bad", smoke=False, max_turns=0)
+    with pytest.raises(ValueError, match="num_generations"):
+        make_config("ministral", "dummy/model", tmp_path / "run_bad_g", smoke=False, num_generations=1)
 
 
 def test_make_config_defaults_to_tensorboard_and_auto_enables_wandb_when_key_set(
@@ -155,6 +168,7 @@ def test_build_eval_namespace_matches_log_rca_contract(tmp_path: Path) -> None:
     assert ns.group_by == "source"
     assert ns.id_field == "qid"
     assert ns.max_tokens == 2048
+    assert ns.max_turns == 50
     assert ns.num_examples == 50
     assert ns.num_samples == 2
 

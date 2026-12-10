@@ -249,3 +249,32 @@ def test_run_ssh_sends_the_remote_command_as_one_shell_word(monkeypatch):
     aws_job._run_ssh(node, "mkdir -p '/home/ubuntu/my repo'", ssh_user="ubuntu", ssh_key=None)
     remote_words = sent["cmd"][sent["cmd"].index("bash") :]
     assert " ".join(remote_words) == "bash -lc 'mkdir -p '\"'\"'/home/ubuntu/my repo'\"'\"''"
+
+
+def test_build_launch_plan_forwards_explicit_max_turns() -> None:
+    cluster = _sample_cluster()
+    default_plan = aws_job.build_launch_plan(
+        cluster=cluster,
+        topology="two-node",
+        family="ministral",
+        mode="train",
+        context_mode="surgical_tools",
+        run_id="run-default-turns",
+        scratch_dir="/opt/dlami/nvme",
+    )
+    assert "--max-turns" not in default_plan["prepare_cmd"][-1]
+
+    custom_plan = aws_job.build_launch_plan(
+        cluster=cluster,
+        topology="two-node",
+        family="ministral",
+        mode="train",
+        context_mode="surgical_tools",
+        run_id="run-custom-turns",
+        scratch_dir="/opt/dlami/nvme",
+        max_turns=35,
+        num_generations=4,
+    )
+    assert "--max-turns 35" in custom_plan["prepare_cmd"][-1]
+    assert "--num-generations 4" in custom_plan["prepare_cmd"][-1]
+    assert custom_plan["total_episodes"] == 32
