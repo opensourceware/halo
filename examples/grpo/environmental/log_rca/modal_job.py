@@ -57,13 +57,24 @@ def launch(
     max_steps: int | None = None,
     eval_steps: int | None = None,
     wandb_secret: str = "",
+    train_gpus: int | None = None,
+    serve_gpus: int | None = None,
+    gpu_type: str = "",
 ) -> None:
     if family not in ("ministral", "inkling"):
         raise ValueError("Select ministral or inkling")
     inkling = family == "inkling"
+    smoke = mode == "smoke"
+    ntrain = train_gpus if train_gpus is not None else (4 if inkling else (1 if smoke else 2))
+    nserve = serve_gpus if serve_gpus is not None else (2 if (inkling and smoke) else (4 if inkling else ntrain))
+    resolved_gpu_type = gpu_type or ("B300" if inkling else "H100")
+    total_gpus = ntrain + nserve
     volume = modal.Volume.from_name("halo-log-rca-runs", create_if_missing=True)
     run_id = f"{mode}-{family}-{context_mode}-{uuid4().hex[:10]}"
-    sys.stdout.write(f"Volume halo-log-rca-runs, directory /{run_id}\n")
+    sys.stdout.write(
+        f"Volume halo-log-rca-runs, directory /{run_id} (gpu={resolved_gpu_type}:{total_gpus}, "
+        f"train={ntrain}, serve={nserve})\n"
+    )
     secrets = [modal.Secret.from_name(wandb_secret)] if wandb_secret else []
     with _build_image(family) as image:
         sandbox = modal.Sandbox.create(
@@ -71,7 +82,7 @@ def launch(
             "-o",
             "pipefail",
             "-c",
-            'python -u -m examples.grpo.environmental.log_rca.job "$1" "$2" "/results/$3" "$4" "$5" "$6" '
+            'python -u -m examples.grpo.environmental.log_rca.job "$1" "$2" "/results/$3" "$4" "$5" "$6" "$7" "$8" '
             '2>&1 | tee "/results/$3.log"',
             "halo",
             family,
@@ -80,9 +91,11 @@ def launch(
             context_mode,
             "" if max_steps is None else str(max_steps),
             "" if eval_steps is None else str(eval_steps),
+            str(ntrain),
+            str(nserve),
             app=app,
             image=image,
-            gpu="B300:4" if inkling else "H100:2",
+            gpu=f"{resolved_gpu_type}:{total_gpus}",
             cpu=(8, 16),
             memory=(131072, 384 * 1024 if inkling else 262144),
             volumes={"/results": volume},
@@ -151,9 +164,23 @@ def prefetch_model(model: str = "inkling") -> None:
 
 
 @app.local_entrypoint()
-def smoke(model: str = "ministral", context_mode: str = "rewrite_context") -> None:
-    """Two GRPO steps over synthetic multi-file log incidents for ministral (H100:2) or inkling (B300:4)."""
-    launch(model, "smoke", SMOKE_SECONDS, context_mode=context_mode)
+def smoke(
+    model: str = "ministral",
+    context_mode: str = "rewrite_context",
+    train_gpus: int = 0,
+    serve_gpus: int = 0,
+    gpu_type: str = "",
+) -> None:
+    """Two GRPO steps over synthetic multi-file log incidents for ministral (16k) or inkling (32k)."""
+    launch(
+        model,
+        "smoke",
+        SMOKE_SECONDS,
+        context_mode=context_mode,
+        train_gpus=None if train_gpus <= 0 else train_gpus,
+        serve_gpus=None if serve_gpus <= 0 else serve_gpus,
+        gpu_type=gpu_type,
+    )
 
 
 @app.local_entrypoint()
@@ -164,6 +191,9 @@ def train(
     max_steps: int = -1,
     eval_steps: int = -1,
     wandb_secret: str = "",
+    train_gpus: int = 0,
+    serve_gpus: int = 0,
+    gpu_type: str = "",
 ) -> None:
     """Full Track 1 training allocation with real RCAEval + synthetic train and OOD ops-lite + LogDx-CI eval."""
     if not 1 <= hours <= 24:
@@ -176,6 +206,9 @@ def train(
         max_steps=None if max_steps < 0 else max_steps,
         eval_steps=None if eval_steps <= 0 else eval_steps,
         wandb_secret=wandb_secret,
+        train_gpus=None if train_gpus <= 0 else train_gpus,
+        serve_gpus=None if serve_gpus <= 0 else serve_gpus,
+        gpu_type=gpu_type,
     )
 
 

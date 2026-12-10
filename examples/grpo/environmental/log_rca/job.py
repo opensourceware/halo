@@ -25,8 +25,11 @@ from examples.grpo.environmental.openresearcher.job import (
 )
 
 
-def _server_args(family: str, model: str) -> list[str]:
+def _server_args(family: str, model: str, *, tp_size: int | None = None) -> list[str]:
     """Build vLLM serving arguments tuned for high-concurrency multi-turn rollouts."""
+    inkling = family == "inkling"
+    resolved_tp = tp_size if tp_size is not None else (2 if inkling else 1)
+    max_model_len = "32768" if inkling else "16384"
     args = [
         "/opt/rollout/bin/python",
         "-m",
@@ -47,9 +50,11 @@ def _server_args(family: str, model: str) -> list[str]:
         "--moe-backend",
         "triton",
         "--max-model-len",
-        "16384",
+        max_model_len,
     ]
-    if family == "inkling":
+    if resolved_tp > 1:
+        args.extend(["--tensor-parallel-size", str(resolved_tp)])
+    if inkling:
         return args + [
             "--gpu-memory-utilization",
             "0.92",
@@ -57,8 +62,6 @@ def _server_args(family: str, model: str) -> list[str]:
             "32768",
             "--max-num-seqs",
             "64",
-            "--tensor-parallel-size",
-            "2",
             "--quantization",
             "inkling2",
             "--tool-call-parser",
@@ -105,13 +108,22 @@ def make_config(
     adapter_dir: Path | None = None,
     eval_steps: int | None = None,
     report_to: str | None = None,
+    ntrain: int | None = None,
 ) -> dict:
     """Build Halo environmental GRPO recipe for Track 1 log/RCA CLM training."""
     inkling = family == "inkling"
-    ntrain = 2 if inkling else 1
-    # Train batch: 4 prompts x 8 generations = 32 episodes/step; smoke: 2 prompts x 4 generations = 8 episodes/step.
+    resolved_ntrain = ntrain if ntrain is not None else (4 if inkling else (1 if smoke else 2))
+    # Train batch: 4 prompts x 8 generations = 32 episodes/step; smoke: at least 1 group of 4 per trainer rank.
     num_generations = 4 if smoke else 8
-    grad_accum = (8 if smoke else 32) // ntrain
+    total_episodes = max(8, resolved_ntrain * num_generations) if smoke else max(32, resolved_ntrain * num_generations)
+    if total_episodes % resolved_ntrain != 0:
+        raise ValueError(f"total_episodes ({total_episodes}) must be divisible by ntrain ({resolved_ntrain})")
+    grad_accum = total_episodes // resolved_ntrain
+    if grad_accum % num_generations != 0:
+        raise ValueError(
+            f"Per-rank trajectories ({grad_accum}) must be divisible by num_generations ({num_generations}); "
+            f"environmental GRPO groups advantages per rank."
+        )
     per_rank_concurrency = grad_accum
     resolved_data = data_dir or (run / "data")
     resolved_report_to = (
@@ -119,15 +131,14 @@ def make_config(
     )
 
     if inkling:
+        if resolved_ntrain < 2:
+            raise ValueError("Inkling-2-Small requires expert_parallel_size >= 2 (frozen_quantized_experts).")
         config = yaml.safe_load(INKLING_RECIPE.read_text())
+        config["expert_parallel_size"] = resolved_ntrain
         config["rollout_adapter_dir"] = str(adapter_dir or (run / "adapters"))
-        if smoke:
-            # Smoke has only 4 slots/rank, so one long episode can force a >20k-token packed bin; keep smoke unpacked.
-            config.pop("packed_microbatch_tokens", None)
-        else:
-            # Train (16 slots/rank) balances rows across 16 bins, amortizing 48-layer frozen-bank dequants cleanly.
-            config["packed_microbatch_tokens"] = 8192
-        config["max_train_row_tokens"] = 4096
+        # Full 32k context per turn row: run dense per-row with host-offloaded reentrant GC so bins cannot spike >32k.
+        config.pop("packed_microbatch_tokens", None)
+        config["max_train_row_tokens"] = 32768
         config["gradient_checkpointing_kwargs"] = {"use_reentrant": True, "offload": True}
         config["loss_forward_importance_weights"] = True
     else:
@@ -141,11 +152,14 @@ def make_config(
                 r".*language_model\.layers\.\d+\."
                 r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
             ),
-            "gradient_checkpointing_kwargs": {"use_reentrant": False},
+            # Full 16k context per turn row: offload layer checkpoints to host RAM; ZeRO-3 when multi-GPU.
+            "gradient_checkpointing_kwargs": {"use_reentrant": False, "offload": True},
             "use_chunked_grpo_logprobs": True,
             "loss_forward_importance_weights": True,
-            "max_train_row_tokens": 6144,
+            "max_train_row_tokens": 16384,
         }
+        if resolved_ntrain > 1:
+            config["fsdp_reshard_after_forward"] = True
 
     resolved_max_steps = (2 if smoke else -1) if max_steps is None else max_steps
     config.pop("test_size", None)
@@ -169,7 +183,7 @@ def make_config(
         },
         train_on_sampled_tokens=True,
         rollout_max_tokens=2048 if inkling else 768,
-        rollout_max_episode_tokens=32768 if inkling else 28672,
+        rollout_max_episode_tokens=65536 if inkling else 32768,
         rollout_temperature=0.7,
         rollout_top_p=0.95,
         rollout_actor_budget=8 if smoke else 32,
@@ -222,16 +236,23 @@ def main(
     context_mode: str = "rewrite_context",
     max_steps: int | None = None,
     eval_steps: int | None = None,
+    train_gpus: int | None = None,
+    serve_gpus: int | None = None,
 ) -> None:
     run.mkdir(parents=True, exist_ok=False)
     smoke = mode == "smoke"
+    inkling = family == "inkling"
+    ntrain = train_gpus if train_gpus is not None else (4 if inkling else (1 if smoke else 2))
+    nserve = serve_gpus if serve_gpus is not None else (2 if (inkling and smoke) else (4 if inkling else ntrain))
     logging.info(
-        "Run directory %s (mode=%s, context_mode=%s, max_steps=%s, eval_steps=%s)",
+        "Run directory %s (mode=%s, context_mode=%s, max_steps=%s, eval_steps=%s, ntrain=%d, nserve=%d)",
         run,
         mode,
         context_mode,
         max_steps,
         eval_steps,
+        ntrain,
+        nserve,
     )
 
     # Stage case files and runtime LoRA adapters on local NVMe instead of network volume to avoid FUSE stalls.
@@ -269,16 +290,17 @@ def main(
         data_dir=local_data_dir,
         adapter_dir=local_adapter_dir,
         eval_steps=eval_steps,
+        ntrain=ntrain,
     )
     recipe = run / "recipe.yaml"
     recipe.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
 
-    ntrain = 1 if family == "ministral" else 2
-    devices = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
-    if len(devices) != 2 * ntrain:
+    expected_gpus = ntrain + nserve
+    devices = [d for d in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if d]
+    if len(devices) != expected_gpus:
         devices = [str(i) for i in range(torch.cuda.device_count())]
-    if len(devices) != 2 * ntrain:
-        raise RuntimeError(f"Expected {2 * ntrain} visible GPUs, found {devices}")
+    if len(devices) < expected_gpus:
+        raise RuntimeError(f"Expected {expected_gpus} visible GPUs (train={ntrain}, serve={nserve}), found {devices}")
 
     if smoke:
         subprocess.run(
@@ -304,7 +326,7 @@ def main(
     )
     server_env = dict(
         shared,
-        CUDA_VISIBLE_DEVICES=",".join(devices[ntrain:]),
+        CUDA_VISIBLE_DEVICES=",".join(devices[ntrain : ntrain + nserve]),
         PATH="/opt/rollout/bin:" + os.environ["PATH"],
         PYTHONPATH="/opt/vllm_patches:/opt/nccl_compat",
         VLLM_NCCL_SO_PATH="/opt/rollout/lib/python3.12/site-packages/nvidia/nccl/lib/libnccl.so.2",
@@ -320,7 +342,11 @@ def main(
         (run / "vllm.log").open("w") as log,
         (run / "gpu_util.log").open("w") as gpu_log,
         subprocess.Popen(
-            _server_args(family, model), cwd="/tmp", env=server_env, stdout=log, stderr=subprocess.STDOUT
+            _server_args(family, model, tp_size=nserve),
+            cwd="/tmp",
+            env=server_env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
         ) as server,
         subprocess.Popen(
             [
@@ -381,6 +407,8 @@ if __name__ == "__main__":
     mode_arg = sys.argv[4] if len(sys.argv) > 4 else "rewrite_context"
     steps_arg = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] not in ("", "none", "None") else None
     eval_steps_arg = int(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] not in ("", "none", "None") else None
+    train_gpus_arg = int(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7] not in ("", "none", "None") else None
+    serve_gpus_arg = int(sys.argv[8]) if len(sys.argv) > 8 and sys.argv[8] not in ("", "none", "None") else None
     main(
         sys.argv[1],
         sys.argv[2],
@@ -388,4 +416,6 @@ if __name__ == "__main__":
         context_mode=mode_arg,
         max_steps=steps_arg,
         eval_steps=eval_steps_arg,
+        train_gpus=train_gpus_arg,
+        serve_gpus=serve_gpus_arg,
     )

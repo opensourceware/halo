@@ -5,9 +5,36 @@ from pathlib import Path
 import pytest
 
 from examples.grpo.environmental.log_rca.evaluate import build_eval_namespace, build_eval_summary
-from examples.grpo.environmental.log_rca.job import make_config
+from examples.grpo.environmental.log_rca.job import _server_args, make_config
 
 pytestmark = pytest.mark.cpu
+
+
+@pytest.mark.parametrize(
+    ("family", "smoke", "ntrain", "expected_ctx", "expected_zero3"),
+    [
+        ("ministral", True, 1, 16384, False),
+        ("ministral", False, 2, 16384, True),
+        ("ministral", False, 4, 16384, True),
+        ("inkling", True, 4, 32768, False),
+        ("inkling", False, 4, 32768, False),
+        ("inkling", False, 2, 32768, False),
+    ],
+)
+def test_make_config_context_limits_and_parallelism(
+    tmp_path: Path, family: str, smoke: bool, ntrain: int, expected_ctx: int, expected_zero3: bool
+) -> None:
+    cfg = make_config(family, "dummy/model", tmp_path / "run", smoke=smoke, ntrain=ntrain, report_to="none")
+    assert cfg["max_train_row_tokens"] == expected_ctx
+    assert cfg["gradient_checkpointing_kwargs"]["offload"] is True
+    assert cfg["gradient_accumulation_steps"] % cfg["num_generations"] == 0
+    assert bool(cfg.get("fsdp_reshard_after_forward", False)) is expected_zero3
+    if family == "inkling":
+        assert cfg["expert_parallel_size"] == ntrain
+        assert "packed_microbatch_tokens" not in cfg
+    srv = _server_args(family, "dummy/model", tp_size=2 if family == "ministral" else 4)
+    assert srv[srv.index("--max-model-len") + 1] == str(expected_ctx)
+    assert srv[srv.index("--tensor-parallel-size") + 1] == ("2" if family == "ministral" else "4")
 
 
 @pytest.mark.parametrize("family", ["ministral", "inkling"])
