@@ -24,7 +24,13 @@ from halo.rewards.samples import CUT_TOOL_CALLS_KEY
 logger = logging.getLogger(__name__)
 
 # What an engine's client error says, lowercased, when the conversation outgrew the context (vLLM, SGLang, OpenAI).
-_CONTEXT_OVERFLOW_MARKERS = ("context length", "maximum model length", "context_length_exceeded")
+# vLLM clamps max_tokens to the window's free room, so a prompt that fills the window is refused as max_tokens 0.
+_CONTEXT_OVERFLOW_MARKERS = (
+    "context length",
+    "maximum model length",
+    "context_length_exceeded",
+    "max_tokens must be at least 1, got 0",
+)
 # What a turn stamps on its step context, and only when it produced it: a row column so named must not read as its own.
 _TURN_STAMPS = (
     "tool_calls",

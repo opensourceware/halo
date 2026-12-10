@@ -2,9 +2,11 @@
 
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
+from examples.grpo.environmental.log_rca import environment
 from examples.grpo.environmental.log_rca.datasets import build_synthetic_log_cases
 from examples.grpo.environmental.log_rca.environment import LogRCAEnvironment
 from examples.grpo.environmental.openresearcher.job import verify_engine_edit
@@ -462,3 +464,10 @@ def test_async_file_edit_arms_engine_receives_edited_context(tmp_path, context_m
     verify_engine_edit(tmp_path, lambda ids: " ".join(m["content"] for m in json.loads(bytes(ids))))
     proof = json.loads((tmp_path / "verified-edit.json").read_text())
     assert "file_arm_evidence" in proof["removed_evidence"]
+
+
+def test_run_bash_returns_undecodable_output_instead_of_raising(tmp_path: Path) -> None:
+    output = environment._run_bash_subprocess(
+        "printf 'ok \\300\\n'", tmp_path, tmp_path, timeout=10.0, max_output_chars=1000
+    )
+    assert output == "ok \ufffd"

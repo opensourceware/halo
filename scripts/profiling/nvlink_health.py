@@ -34,7 +34,7 @@ import subprocess
 import sys
 from collections import defaultdict
 
-# Counters that mean FEC did not absorb the error: any non-zero value is a fabric fault.
+# Counters that mean the link lost data or retrained: any non-zero value is a fabric fault.
 HARD_ERROR_KEYS = (
     "Malformed packet Errors",
     "Buffer overrun Errors",
@@ -47,7 +47,11 @@ HARD_ERROR_KEYS = (
     "Link recovery failed events",
     "Effective Errors",
     "Symbol Errors",
+    "Recovery Errors",
 )
+
+# Hopper reports no FEC bins: replay retransmits a CRC-failed flit, so these count retried traffic, not lost data.
+RETRIED_KEYS = ("CRC Errors", "Replay Errors")
 
 # FEC bin N = codewords needing N symbol corrections. A handful in deep bins across ~1e13 codewords is normal link
 # noise, so depth alone is a watch signal.
@@ -94,13 +98,13 @@ def link_speeds(gpu: int) -> dict[int, str]:
 
 
 def assess_link(counters: dict[str, int]) -> dict:
-    """Only errors FEC did not absorb make a link unhealthy. Pre-FEC churn (a high correction rate, deep bins) is
-    ``marginal``: the link carries data correctly but has less margin, the usual source of nonfatal Xid 145."""
+    """Only errors FEC did not absorb make a link unhealthy. Correctable churn (a high correction rate, deep FEC bins,
+    CRC replays) is ``marginal``: the link carries data correctly but has less margin, the usual source of nonfatal
+    Xid 145."""
     hard = {key: counters[key] for key in HARD_ERROR_KEYS if counters.get(key)}
+    retried = {key: counters[key] for key in RETRIED_KEYS if counters.get(key)}
     fec = {int(m.group(1)): v for k, v in counters.items() if (m := re.fullmatch(r"FEC Errors - (\d+)", k))}
     if not fec and not any(key in counters for key in HARD_ERROR_KEYS):
-        # A driver spelling the counters differently (the pre-FEC Replay/Recovery/CRC set) would
-        # otherwise read as a clean link with nothing checked.
         raise RuntimeError(
             f"unrecognized NVLink counter set {sorted(counters)}: none of the hard-error or FEC counters "
             "this check reads is present, so the nvidia-smi nvlink -e format is not the one parsed here."
@@ -111,11 +115,12 @@ def assess_link(counters: dict[str, int]) -> dict:
     rate = corrected / total if total else 0.0
     return {
         "hard_errors": hard,
+        "retried_errors": retried,
         "deep_fec_bins": deep,
         "correction_rate": rate,
         "corrected_codewords": corrected,
         "unhealthy": bool(hard),
-        "marginal": not hard and (rate > CORRECTION_RATE_WARN or bool(deep)),
+        "marginal": not hard and (rate > CORRECTION_RATE_WARN or bool(deep) or bool(retried)),
     }
 
 
@@ -183,6 +188,8 @@ def main() -> int:
                 )
                 if result["hard_errors"]:
                     print(f"    hard errors: {result['hard_errors']}")
+                if result["retried_errors"]:
+                    print(f"    retried (CRC/replay): {result['retried_errors']}")
                 if result["deep_fec_bins"]:
                     print(f"    deep FEC bins (>={DEEP_FEC_BIN}): {result['deep_fec_bins']}")
 

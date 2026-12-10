@@ -238,3 +238,13 @@ def test_cli_dry_run_commands_emit_valid_plans_without_network(
     aws_job.main(["stop", "--cluster-file", str(cluster_file), "--run-id", "run-123", "--dry-run"])
     stop_out = capsys.readouterr().out
     assert "--filter name=halo-log-rca --filter name=run-123" in stop_out
+
+
+def test_run_ssh_sends_the_remote_command_as_one_shell_word(monkeypatch):
+    """ssh joins its arguments with spaces, so an unquoted ``bash -lc mkdir -p dir`` runs ``mkdir`` alone."""
+    sent = {}
+    monkeypatch.setattr(aws_job, "_run_local", lambda cmd, capture=False: sent.setdefault("cmd", cmd))
+    node = _sample_cluster().nodes[0]
+    aws_job._run_ssh(node, "mkdir -p '/home/ubuntu/my repo'", ssh_user="ubuntu", ssh_key=None)
+    remote_words = sent["cmd"][sent["cmd"].index("bash") :]
+    assert " ".join(remote_words) == "bash -lc 'mkdir -p '\"'\"'/home/ubuntu/my repo'\"'\"''"

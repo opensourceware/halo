@@ -62,9 +62,28 @@ def test_hard_error_outranks_correctable_churn():
 
 
 def test_an_unrecognized_counter_set_fails_instead_of_reading_clean():
-    """The pre-FEC spelling (Replay/Recovery/CRC) matches no counter read here, so a CRC fault would read clean."""
     with pytest.raises(RuntimeError, match="unrecognized NVLink counter set"):
-        nvlink_health.assess_link({"Replay Errors": 0, "Recovery Errors": 0, "CRC Errors": 3})
+        nvlink_health.assess_link({"Flit Errors": 0, "Lane Errors": 3})
+
+
+def test_a_clean_hopper_link_passes():
+    """H100 drivers report Replay/Recovery/CRC counters instead of FEC bins."""
+    result = nvlink_health.assess_link({"Replay Errors": 0, "Recovery Errors": 0, "CRC Errors": 0})
+    assert not result["unhealthy"]
+    assert not result["marginal"]
+
+
+def test_a_hopper_crc_error_is_marginal_not_unhealthy():
+    result = nvlink_health.assess_link({"Replay Errors": 3, "Recovery Errors": 0, "CRC Errors": 3})
+    assert result["marginal"]
+    assert not result["unhealthy"]
+    assert result["retried_errors"] == {"CRC Errors": 3, "Replay Errors": 3}
+
+
+def test_a_hopper_link_recovery_fails_the_check():
+    result = nvlink_health.assess_link({"Replay Errors": 0, "Recovery Errors": 1, "CRC Errors": 0})
+    assert result["unhealthy"]
+    assert result["hard_errors"] == {"Recovery Errors": 1}
 
 
 def test_a_link_reporting_only_fec_bins_is_still_assessed():

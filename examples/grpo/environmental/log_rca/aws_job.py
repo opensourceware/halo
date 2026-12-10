@@ -871,7 +871,7 @@ def _run_ssh(
     ssh_key: str | None,
     capture: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    cmd = _ssh_base(node, ssh_user, ssh_key) + ["bash", "-lc", remote_cmd]
+    cmd = _ssh_base(node, ssh_user, ssh_key) + ["bash", "-lc", shlex.quote(remote_cmd)]
     logger.info("[%s] %s", node.name, remote_cmd.splitlines()[0][:120])
     return _run_local(cmd, capture=capture)
 

@@ -1,11 +1,13 @@
 """CPU tests for Track 1 dev-set evaluation wiring, summary aggregation, and in-training eval config invariants."""
 
+import json
 from pathlib import Path
 
 import pytest
 
 from examples.grpo.environmental.log_rca.evaluate import build_eval_namespace, build_eval_summary
-from examples.grpo.environmental.log_rca.job import _server_args, make_config
+from examples.grpo.environmental.log_rca.job import TRAIN_EVAL_DIR, _server_args, make_config, save_train_eval_dataset
+from halo.data.sources.loading import load_dataset_from_source
 
 pytestmark = pytest.mark.cpu
 
@@ -52,13 +54,24 @@ def test_make_config_wires_in_training_dev_eval_invariants(tmp_path: Path, famil
     assert cfg["eval_strategy"] == "steps"
     assert cfg["eval_steps"] == 20
     assert cfg["eval_on_start"] is True
-    assert cfg["eval_dataset"] == [str(data_dir / "eval.jsonl")]
+    assert cfg["dataset"] == [str(data_dir / TRAIN_EVAL_DIR)]
+    assert "eval_dataset" not in cfg
     # Required by Halo's packed_rules.reject_unpackable_options and environmental_rules.reject_straddling_eval_groups.
     assert cfg["per_device_eval_batch_size"] == 1
     assert cfg["num_generations_eval"] == 1
     assert cfg["dataloader_drop_last"] is False
     assert cfg["eval_rollout_batch_size"] % cfg["num_generations_eval"] == 0
     assert cfg["eval_rollout_batch_size"] <= cfg["max_concurrent_rollouts"]
+
+
+def test_saved_train_eval_dataset_loads_with_the_eval_rows_as_its_test_split(tmp_path: Path) -> None:
+    rows = {"train.jsonl": ["t1", "t2", "t3"], "eval.jsonl": ["e1", "e2"]}
+    for name, ids in rows.items():
+        lines = [json.dumps({"question": i, "answer": i, "case_id": i, "task_kind": "rca_multi"}) for i in ids]
+        (tmp_path / name).write_text("\n".join(lines) + "\n")
+    loaded = load_dataset_from_source(str(save_train_eval_dataset(tmp_path)))
+    assert loaded["train"]["case_id"] == rows["train.jsonl"]
+    assert loaded["test"]["case_id"] == rows["eval.jsonl"]
 
 
 def test_make_config_defaults_to_tensorboard_and_auto_enables_wandb_when_key_set(

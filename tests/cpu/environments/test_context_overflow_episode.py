@@ -56,5 +56,17 @@ async def test_a_clean_episode_reads_zero():
     assert CONTEXT_OVERFLOW_KEY not in result.trajectory.info
 
 
+async def test_a_prompt_that_fills_the_vllm_window_keeps_the_row_and_the_reward():
+    filled = ray_actors.RolloutHTTPError(
+        400,
+        "vllm",
+        '{"error":{"message":"max_tokens must be at least 1, got 0. (parameter=max_tokens, value=0)",'
+        '"type":"BadRequestError","param":"max_tokens","code":400}}',
+    )
+    result = await _run([_actor_tool_turn(), filled])
+    assert result.error is None and result.counts_toward_baseline
+    assert result.trajectory.info[CONTEXT_OVERFLOW_KEY] is True
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

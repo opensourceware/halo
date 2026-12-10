@@ -15,6 +15,7 @@ from urllib.request import urlopen
 
 import torch
 import yaml
+from datasets import Dataset, DatasetDict
 from huggingface_hub import HfApi, snapshot_download
 from transformers import AutoTokenizer
 
@@ -97,6 +98,18 @@ def _server_args(family: str, model: str, *, tp_size: int | None = None) -> list
         "--tool-call-parser",
         "mistral",
     ]
+
+
+TRAIN_EVAL_DIR = "train_eval"
+
+
+def save_train_eval_dataset(data_dir: Path) -> Path:
+    """Save ``train.jsonl`` and ``eval.jsonl`` as one ``save_to_disk`` dataset, which Halo reads as its train/test
+    splits; it takes held-out rows only from a source's own test split."""
+    out = data_dir / TRAIN_EVAL_DIR
+    splits = {"train": "train.jsonl", "test": "eval.jsonl"}
+    DatasetDict({split: Dataset.from_json(str(data_dir / name)) for split, name in splits.items()}).save_to_disk(out)
+    return out
 
 
 def make_config(
@@ -247,7 +260,7 @@ def make_config(
         )
     if eval_steps is not None and eval_steps > 0 and not smoke:
         config.update(
-            eval_dataset=[str(resolved_data / "eval.jsonl")],
+            dataset=[str(resolved_data / TRAIN_EVAL_DIR)],
             eval_strategy="steps",
             eval_steps=eval_steps,
             eval_on_start=True,
@@ -292,6 +305,8 @@ def prepare_run(
         src_meta = local_data_dir / meta_name
         if src_meta.is_file():
             shutil.copy2(src_meta, audit_data_dir / meta_name)
+    if eval_steps is not None and eval_steps > 0 and not smoke:
+        save_train_eval_dataset(local_data_dir)
     resolved_rev = model_revision or HfApi().model_info(MODELS[family]).sha
     model = snapshot_download(
         MODELS[family],

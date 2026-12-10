@@ -174,6 +174,7 @@ def _run_sandboxed_command(
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
+        "errors": "replace",
         "start_new_session": True,
         "preexec_fn": lambda: _apply_child_rlimits(timeout),
     }
