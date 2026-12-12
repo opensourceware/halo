@@ -1,11 +1,11 @@
-"""Verify Track 1 LogRCAEnvironment per-turn GRPO rows match the edited prompt views across all 3 CLM arms."""
+"""Verify Track 1 LogRCAEnvironment per-turn GRPO rows match the edited prompt views across both context arms."""
 
 import json
 
 import pytest
 
 from halo.environments.rollouts.episode_loop import RolloutResult
-from tests.cpu.environments.test_log_rca_clm import play_bash_episode, play_log_episode, play_surgical_episode
+from tests.cpu.environments.test_log_rca_clm import play_clm_episode, play_log_episode
 from tests.cpu.grpo.test_token_id_training import _render_stub
 
 
@@ -13,8 +13,7 @@ from tests.cpu.grpo.test_token_id_training import _render_stub
     ("player", "expected_completions"),
     [
         (play_log_episode, [[7], [7], [7], [7], [8]]),
-        (play_surgical_episode, [[7], [7], [7], [7], [7], [7], [7], [8]]),
-        (play_bash_episode, [[7], [7], [7], [7], [7], [8]]),
+        (play_clm_episode, [[7], [7], [7], [8]]),
     ],
 )
 @pytest.mark.parametrize("capture", [False, True])

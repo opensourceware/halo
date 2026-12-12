@@ -176,7 +176,7 @@ def test_build_eval_namespace_matches_log_rca_contract(tmp_path: Path) -> None:
 def test_only_the_clm_arm_gets_a_context_budget_of_the_window_less_one_turn(tmp_path: Path) -> None:
     clm = make_config("ministral", "dummy/model", tmp_path / "clm", smoke=False, context_mode="clm")
     assert clm["environment_kwargs"]["context_budget_tokens"] == 16384 - 768
-    notes = make_config("ministral", "dummy/model", tmp_path / "notes", smoke=False, context_mode="bash_context")
+    notes = make_config("ministral", "dummy/model", tmp_path / "notes", smoke=False, context_mode="rewrite_context")
     assert "context_budget_tokens" not in notes["environment_kwargs"]
     ns = build_eval_namespace(
         dataset_path=tmp_path / "eval.jsonl",

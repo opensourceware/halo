@@ -37,7 +37,7 @@ MODELS = {
     "ministral": "mistralai/Ministral-3-14B-Instruct-2512-BF16",
     "inkling": "thinkingmachines/Inkling-2-Small",
 }
-CONTEXT_MODES = ("rewrite_context", "surgical_tools", "bash_context", "clm")
+CONTEXT_MODES = ("rewrite_context", "clm")
 GPUS_PER_NODE_BY_INSTANCE = {
     "p5.48xlarge": 8,
     "p5e.48xlarge": 8,

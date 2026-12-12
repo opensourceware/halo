@@ -94,7 +94,7 @@ def test_build_launch_plan_two_node_disaggregated_efa_16_h100() -> None:
         topology="two-node",
         family="ministral",
         mode="train",
-        context_mode="surgical_tools",
+        context_mode="clm",
         run_id="run-efa-test",
         scratch_dir="/opt/dlami/nvme",
         eval_steps=20,
@@ -164,7 +164,7 @@ def test_build_launch_plan_single_node_parallel_arms_uses_local_nvlink() -> None
         node_index=1,
         family="ministral",
         mode="train",
-        context_mode="bash_context",
+        context_mode="rewrite_context",
         run_id="run-arm-bash",
         scratch_dir="/opt/dlami/nvme",
     )
@@ -214,7 +214,7 @@ def test_cli_dry_run_commands_emit_valid_plans_without_network(
             "--topology",
             "two-node",
             "--context-mode",
-            "surgical_tools",
+            "clm",
             "--dry-run",
         ]
     )
@@ -258,7 +258,7 @@ def test_build_launch_plan_forwards_explicit_max_turns() -> None:
         topology="two-node",
         family="ministral",
         mode="train",
-        context_mode="surgical_tools",
+        context_mode="clm",
         run_id="run-default-turns",
         scratch_dir="/opt/dlami/nvme",
     )
@@ -269,7 +269,7 @@ def test_build_launch_plan_forwards_explicit_max_turns() -> None:
         topology="two-node",
         family="ministral",
         mode="train",
-        context_mode="surgical_tools",
+        context_mode="clm",
         run_id="run-custom-turns",
         scratch_dir="/opt/dlami/nvme",
         max_turns=35,
