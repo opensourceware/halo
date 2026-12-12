@@ -1,5 +1,7 @@
 """Editable-context GRPO environment for large-scale log parsing, observability RCA, and CI/CD forensics."""
 
+import asyncio
+import errno
 import json
 import math
 import os
@@ -8,6 +10,7 @@ import re
 import resource
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,20 +24,42 @@ from halo.environments.episodes.episode_keys import ANSWER_KEY, COMPLETED_KEY, C
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import Message, Trajectory
 from halo.environments.protocols.native_tool_use import AsyncNativeToolUseEnvironment
-from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolCallRefused, ToolParameter
+from halo.environments.tools.definitions import (
+    NativeTool,
+    NativeToolCall,
+    NativeToolRegistry,
+    NativeToolResult,
+    ToolCallRefused,
+    ToolParameter,
+)
 
 EDIT_PREFIX = "Working context saved:\n"
 BASH_OUTPUT_MARKER = "\n<<<HALO_COMMAND_OUTPUT>>>\n"
 CONTEXT_FILENAME = "context.md"
-SUPPORTED_CONTEXT_MODES = ("rewrite_context", "surgical_tools", "bash_context")
+SUPPORTED_CONTEXT_MODES = ("rewrite_context", "surgical_tools", "bash_context", "clm")
+WRITABLE_CONTEXT_MODES = frozenset({"bash_context", "clm"})
 SURGICAL_EDIT_TOOLS = frozenset({"write_context", "append_context", "edit_context", "delete_context_lines"})
-EDIT_TOOL_NAMES = frozenset({"rewrite_context", "run_bash", "run_python", *SURGICAL_EDIT_TOOLS})
 EVIDENCE_TOOL_NAMES = frozenset({"list_files", "inspect_file", "search_logs", "run_python", "run_bash"})
 
 DEFAULT_MAX_CONTEXT_CHARS = 2400
+# The clm file is the whole context, so its cap only refuses an edit no served window could hold.
+CLM_MAX_CONTEXT_FILE_CHARS = 128 * 1024
 DEFAULT_MAX_TOOL_OUTPUT_CHARS = 3200
 DEFAULT_PYTHON_TIMEOUT = 15.0
 DEFAULT_PYTHON_FSIZE_BYTES = 64 * 1024 * 1024
+CONTEXT_REMINDER_MARGIN_TOKENS = 2048
+# Below the ~4 of English text, so the estimate errs toward reminding early on logs and JSON.
+CHARS_PER_TOKEN_ESTIMATE = 3
+CONTEXT_CHANGED_NOTE = "[context.md changed: your context is now the edited file.]"
+WORKSPACE_LOST_NOTE = "[Your workspace was removed, so a fresh one now holds context.md.]"
+CONTEXT_START_TURN = "[context.md begins]"
+
+_TURN_MARKER = re.compile(r"^\[\[CTX_TURN(?:[ \t]+(?P<number>\d+))?(?P<attrs>[^\]\n]*)\]\]$", re.MULTILINE)
+_CALL_MARKER = re.compile(r"^\[\[TOOL_CALL (?P<name>[^\]\s]+)\]\]$", re.MULTILINE)
+# No \b: _TURN_MARKER also parses "[[CTX_TURN_8 ...]]", so every line with either prefix is escaped.
+_MARKER_LINE = re.compile(r"^(\\*\[\[(?:CTX_TURN|TOOL_CALL))", re.MULTILINE)
+_ESCAPED_MARKER_LINE = re.compile(r"^\\(\\*\[\[(?:CTX_TURN|TOOL_CALL))", re.MULTILINE)
+_HEADER_NAME_UNSAFE = re.compile(r"[^\w.-]")
 
 _BASE_SYSTEM = (
     "You are an SRE and log-forensics engineer investigating a large telemetry or CI/CD incident. "
@@ -63,6 +88,15 @@ _CONTEXT_SYSTEM_INSTRUCTIONS = {
         "conversation history is compacted so you see only the original task, the current context.md under "
         "'Your working notes:', and subsequent turns; do not re-run checks already confirmed in your notes. "
     ),
+    "clm": (
+        "Your context, every turn after this system message, is mirrored to './context.md': one block per turn, "
+        "headed '[[CTX_TURN n role=...]]', with each tool call written as a '[[TOOL_CALL name]]' line followed by its "
+        "JSON arguments. The file is your context. When a run_bash or run_python command changes it, your next turn "
+        "sees exactly the edited file and anything you removed is gone; a block whose role is not user, assistant or "
+        "tool reaches you as a user turn. When you leave the file alone, each new turn is appended to it. Edit it to "
+        "drop or shorten outputs you no longer need or to keep running notes; do not re-run checks whose results "
+        "your context still holds. "
+    ),
 }
 
 _FINAL_ANSWER_SUFFIX = (
@@ -84,13 +118,18 @@ _DIAGNOSTIC_EDIT_PROMPTS = {
         "(for example `cat <<'EOF' > context.md`) once, and once Your working notes already contain the answer "
         "respond directly with the final JSON."
     ),
+    "clm": (
+        " For this diagnostic, inspect the incident, edit ./context.md once to replace a verbose tool output with a "
+        "short note, and respond directly with the final JSON once your context holds the answer."
+    ),
 }
 
 SYSTEM = _BASE_SYSTEM + _CONTEXT_SYSTEM_INSTRUCTIONS["rewrite_context"] + _FINAL_ANSWER_SUFFIX
 
 
 def accepted_edit(message: Message) -> bool:
-    return message.role == "tool" and message.name in EDIT_TOOL_NAMES and message.content.startswith(EDIT_PREFIX)
+    """Any tool's reply may carry one: the clm arm records an edit on whichever tool ran in the turn that found it."""
+    return message.role == "tool" and message.content.startswith(EDIT_PREFIX)
 
 
 def extract_edit_notes(message: Message) -> tuple[str, str]:
@@ -114,6 +153,160 @@ def _guard_non_edit_output(output: str) -> str:
     if output.startswith(EDIT_PREFIX):
         return f"[stdout]\n{output}"
     return output
+
+
+def _escape_markers(text: str) -> str:
+    """One more backslash on each line that reads as a block marker, so a turn's own text never splits the file."""
+    return _MARKER_LINE.sub(r"\\\1", text)
+
+
+def _unescape_markers(text: str) -> str:
+    return _ESCAPED_MARKER_LINE.sub(r"\1", text)
+
+
+def _header_name(name: str | None) -> str:
+    return _HEADER_NAME_UNSAFE.sub("_", name or "unknown")
+
+
+def _context_block(number: int, message: Message) -> str:
+    attrs = f"role={message.role}"
+    if message.role == "tool" and message.name:
+        attrs += f" name={_header_name(message.name)}"
+    lines = [_escape_markers(message.content)] if message.content else []
+    for call in message.tool_calls or ():
+        function = call.get("function") or {}
+        arguments = function.get("arguments")
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments or {})
+        lines += [f"[[TOOL_CALL {_header_name(function.get('name'))}]]", _escape_markers(arguments)]
+    body = "\n".join(lines)
+    return f"[[CTX_TURN {number} {attrs}]]\n{body}\n\n"
+
+
+def append_context_blocks(text: str, messages: Sequence[Message]) -> str:
+    """``text`` followed by one block per message, numbered on from the highest turn number ``text`` holds."""
+    number = max((int(marker["number"]) for marker in _TURN_MARKER.finditer(text) if marker["number"]), default=0)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    for message in messages:
+        number += 1
+        text += _context_block(number, message)
+    return text
+
+
+def _split_at_snapshot(messages: Sequence[Message]) -> tuple[str | None, list[Message]]:
+    """The latest ``context.md`` snapshot (``None`` before the first edit) and the turns recorded after it, its own
+    reply first."""
+    for index in range(len(messages) - 1, -1, -1):
+        if accepted_edit(messages[index]):
+            snapshot, output = extract_edit_notes(messages[index])
+            return snapshot, [replace(messages[index], content=output), *messages[index + 1 :]]
+    start = 1 if messages and messages[0].role == "system" else 0
+    return None, list(messages[start:])
+
+
+def context_file_text(messages: Sequence[Message]) -> str:
+    """What the clm arm's ``context.md`` holds once ``messages`` are recorded."""
+    snapshot, later = _split_at_snapshot(messages)
+    return append_context_blocks(snapshot or "", later)
+
+
+def _parsed_assistant(body: str, turn: int) -> Message:
+    """A call whose arguments are no JSON object stays in the text: vLLM would replace them with ``{}``."""
+    calls = list(_CALL_MARKER.finditer(body))
+    text = body[: calls[0].start()] if calls else body
+    tool_calls = []
+    for position, call in enumerate(calls):
+        end = calls[position + 1].start() if position + 1 < len(calls) else len(body)
+        arguments = _unescape_markers(body[call.end() : end].strip()) or "{}"
+        try:
+            parsed = json.loads(arguments)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            call_id = f"ctx{turn:03d}{position:03d}"
+            tool_calls.append(
+                {"id": call_id, "type": "function", "function": {"name": call["name"], "arguments": arguments}}
+            )
+        else:
+            text += body[call.start() : end]
+    return Message.assistant(_unescape_markers(text.strip("\n")), tool_calls=tool_calls or None)
+
+
+def parse_context_file(text: str) -> list[Message]:
+    """The turns ``text`` holds. Text before the first marker, and a block of any role but user, assistant or tool,
+    become a user turn, the latter headed by its role."""
+    markers = list(_TURN_MARKER.finditer(text))
+    preamble = text[: markers[0].start()] if markers else text
+    turns = [Message.user(_unescape_markers(preamble.strip("\n")))] if preamble.strip() else []
+    for position, marker in enumerate(markers):
+        end = markers[position + 1].start() if position + 1 < len(markers) else len(text)
+        body = text[marker.end() : end].strip("\n")
+        attrs = dict(re.findall(r"(\w+)=(\S+)", marker["attrs"]))
+        role = attrs.get("role", "user")
+        if role == "assistant":
+            turns.append(_parsed_assistant(body, len(turns)))
+        elif role == "tool":
+            turns.append(Message(role="tool", content=_unescape_markers(body), name=attrs.get("name")))
+        elif role == "user":
+            turns.append(Message.user(_unescape_markers(body)))
+        else:
+            turns.append(Message.user(f"[{role}]\n{_unescape_markers(body)}"))
+    return turns
+
+
+def _renderable_turns(messages: Sequence[Message]) -> list[Message]:
+    """Turns a chat template accepts: a tool reply takes the id of the call it answers, one answering no call becomes
+    a user turn, and an empty user turn is dropped."""
+    turns: list[Message] = []
+    pending: list[str] = []
+    for message in messages:
+        if message.role == "tool":
+            if pending:
+                turns.append(replace(message, tool_call_id=pending.pop(0)))
+                continue
+            message = Message.user(f"[{message.name or 'tool'} output]\n{message.content}")
+        if message.role == "assistant":
+            pending = [call["id"] for call in message.tool_calls or ()]
+        elif message.role == "user":
+            pending = []
+            if not message.content.strip():
+                continue
+        turns.append(message)
+    return turns
+
+
+def live_context(messages: Sequence[Message]) -> list[Message]:
+    """The clm arm's next prompt: the recorded turns as they are until the first edit; after one, the system turn,
+    the latest snapshot parsed into turns, and every turn recorded after it."""
+    snapshot, later = _split_at_snapshot(messages)
+    if snapshot is None:
+        return list(messages)
+    head = [message for message in messages[:1] if message.role == "system"]
+    body = _renderable_turns([*parse_context_file(snapshot), *later])
+    if not body or body[0].role != "user":
+        # Ministral's template lists the tools only before the first user turn.
+        body = [Message.user(CONTEXT_START_TURN), *body]
+    return [*head, *body]
+
+
+def _mirrored_count(messages: Sequence[Message]) -> int:
+    """How many of ``messages`` the clm arm's ``context.md`` already holds: through the last tool reply, since every
+    tool turn ends by writing them."""
+    last_tool = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].role == "tool"), None)
+    if last_tool is not None:
+        return last_tool + 1
+    return 1 if messages and messages[0].role == "system" else 0
+
+
+def _read_regular_file(path: Path) -> str:
+    """Raises ``OSError`` unless ``path`` is a regular file, since a command's background process can swap it after
+    any check; line endings stay as written, so an untouched file still equals its mirror."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with open(fd, encoding="utf-8", newline="") as handle:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        return handle.read()
 
 
 def _resolve_incident_file(incident_dir: Path, relative_path: str) -> Path:
@@ -237,7 +430,8 @@ def _run_bash_subprocess(
 
 
 class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
-    """Editable-context log/RCA environment with bounded execution, 3 CLM arms, and deterministic grading."""
+    """Editable-context log/RCA environment with bounded execution, context-editing arms, and deterministic grading.
+    ``context_budget_tokens`` (clm only) is the prompt room the editing reminder counts against."""
 
     requires_answer = True
     rewrites_history_in_view = True
@@ -247,7 +441,8 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
         cases_dir: str,
         *,
         context_mode: str = "rewrite_context",
-        max_context_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
+        max_context_chars: int | None = None,
+        context_budget_tokens: int | None = None,
         max_tool_output_chars: int = DEFAULT_MAX_TOOL_OUTPUT_CHARS,
         python_timeout: float = DEFAULT_PYTHON_TIMEOUT,
         prompt_for_edit: bool = False,
@@ -256,9 +451,17 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
     ):
         if context_mode not in SUPPORTED_CONTEXT_MODES:
             raise ValueError(f"Unsupported context_mode {context_mode!r}; supported modes: {SUPPORTED_CONTEXT_MODES}")
+        if context_budget_tokens is not None and context_mode != "clm":
+            raise ValueError(
+                f"context_budget_tokens sets the clm arm's editing reminder, but context_mode is {context_mode!r}; "
+                "drop it or use context_mode='clm'"
+            )
         self.cases_dir = Path(cases_dir).resolve()
         self.context_mode = context_mode
+        if max_context_chars is None:
+            max_context_chars = CLM_MAX_CONTEXT_FILE_CHARS if context_mode == "clm" else DEFAULT_MAX_CONTEXT_CHARS
         self.max_context_chars = max_context_chars
+        self.context_budget_tokens = context_budget_tokens
         self.max_tool_output_chars = max_tool_output_chars
         self.python_timeout = python_timeout
         self.audit_dir = Path(audit_dir) if audit_dir else None
@@ -387,6 +590,17 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
                     handler=self._tool_run_bash,
                 )
             )
+            return
+        if self.context_mode == "clm":
+            tools.register(
+                NativeTool(
+                    "run_bash",
+                    "Run a bounded bash command in the scratch workspace (read-only './incident'). './context.md' "
+                    "is your context: a command that changes it changes what you see from your next turn.",
+                    [ToolParameter("command", "string", "Bash command to execute in the scratch directory.")],
+                    handler=self._tool_run_bash,
+                )
+            )
 
     def _incident_dir_for(self, trajectory: Trajectory) -> Path:
         ctx = trajectory.info.get(CONTEXT_KEY) or {}
@@ -421,14 +635,14 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
             os.chmod(dst, 0o444)
             # Also link at scratch root so both open('metrics.csv') and open('incident/metrics.csv') work.
             os.symlink(dst, scratch / src.name)
-        if self.context_mode in ("surgical_tools", "bash_context"):
+        if self.context_mode != "rewrite_context":
             ctx_file = scratch / CONTEXT_FILENAME
             ctx_file.write_text("", encoding="utf-8")
-            os.chmod(ctx_file, 0o644 if self.context_mode == "bash_context" else 0o444)
+            os.chmod(ctx_file, 0o644 if self.context_mode in WRITABLE_CONTEXT_MODES else 0o444)
         drop_ids = _unprivileged_ids()
         if drop_ids is not None:
             os.chown(scratch, drop_ids[0], drop_ids[1])
-            if self.context_mode == "bash_context":
+            if self.context_mode in WRITABLE_CONTEXT_MODES:
                 os.chown(scratch / CONTEXT_FILENAME, drop_ids[0], drop_ids[1])
             os.chmod(scratch, 0o700)
             os.chmod(local_incident, 0o555)
@@ -448,19 +662,25 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
     def _read_context_file(self, ctx_file: Path) -> str:
         if not ctx_file.exists():
             return ""
-        return ctx_file.read_text(encoding="utf-8")
+        return _read_regular_file(ctx_file)
 
     def _write_context_file(self, ctx_file: Path, content: str) -> None:
-        if ctx_file.is_symlink():
-            ctx_file.unlink()
-        if ctx_file.exists():
-            os.chmod(ctx_file, 0o644)
-        ctx_file.write_text(content, encoding="utf-8")
-        mode = 0o644 if self.context_mode == "bash_context" else 0o444
-        os.chmod(ctx_file, mode)
-        drop_ids = _unprivileged_ids()
-        if drop_ids is not None and self.context_mode == "bash_context":
-            os.chown(ctx_file, drop_ids[0], drop_ids[1])
+        """Rename a new file over ``context.md``: the rename replaces a symlink a command swapped in, where a write
+        would follow it."""
+        writable = self.context_mode in WRITABLE_CONTEXT_MODES
+        staged = ctx_file.with_name(f".{ctx_file.name}.{uuid4().hex}")
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with open(fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write(content)
+                os.fchmod(fd, 0o644 if writable else 0o444)
+                drop_ids = _unprivileged_ids()
+                if drop_ids is not None and writable:
+                    os.fchown(fd, drop_ids[0], drop_ids[1])
+            os.replace(staged, ctx_file)
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
 
     def _validate_and_commit_context(self, ctx_file: Path, new_content: str) -> str:
         if len(new_content) > self.max_context_chars:
@@ -468,8 +688,9 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
         self._write_context_file(ctx_file, new_content)
         return EDIT_PREFIX + new_content
 
-    def _capture_bash_context_edit(self, ctx_file: Path, before: str, output: str) -> str:
-        """Validate ``context.md`` after a bash/python command in ``bash_context`` mode; compact if modified."""
+    def _read_context_or_revert(self, ctx_file: Path, before: str) -> str:
+        """``context.md`` as a command left it; a symlink, non-file, non-UTF-8 or oversized edit is reverted to
+        ``before`` and refused."""
         if ctx_file.is_symlink():
             ctx_file.unlink()
             self._write_context_file(ctx_file, before)
@@ -482,11 +703,11 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
             self._write_context_file(ctx_file, before)
             raise ToolCallRefused("context.md must remain a regular file; edit reverted.")
         try:
-            after = ctx_file.read_text(encoding="utf-8") if ctx_file.exists() else ""
+            after = _read_regular_file(ctx_file) if ctx_file.exists() else ""
         except UnicodeDecodeError as exc:
             self._write_context_file(ctx_file, before)
             raise ToolCallRefused("context.md must contain valid UTF-8 text; edit reverted.") from exc
-        if len(after) > self.max_context_chars:
+        if len(after) > max(len(before), self.max_context_chars):
             self._write_context_file(ctx_file, before)
             raise ToolCallRefused(
                 f"context.md grew to {len(after)} chars (limit {self.max_context_chars}); edit reverted. "
@@ -494,6 +715,11 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
             )
         if not ctx_file.exists():
             self._write_context_file(ctx_file, "")
+        return after
+
+    def _capture_bash_context_edit(self, ctx_file: Path, before: str, output: str) -> str:
+        """Validate ``context.md`` after a bash/python command in ``bash_context`` mode; compact if modified."""
+        after = self._read_context_or_revert(ctx_file, before)
         if after != before:
             if output and output != "(no output)":
                 return f"{EDIT_PREFIX}{after}{BASH_OUTPUT_MARKER}{output}"
@@ -576,7 +802,7 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
         trajectory, incident_dir = self._active_incident_dir()
         scratch = self._scratch_dir_for(trajectory, incident_dir)
         ctx_file = scratch / CONTEXT_FILENAME
-        before = self._read_context_file(ctx_file)
+        before = self._read_context_file(ctx_file) if self.context_mode == "bash_context" else ""
         output = _run_bash_subprocess(
             command,
             scratch,
@@ -584,7 +810,9 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
             timeout=self.python_timeout,
             max_output_chars=self.max_tool_output_chars,
         )
-        return self._capture_bash_context_edit(ctx_file, before, output)
+        if self.context_mode == "bash_context":
+            return self._capture_bash_context_edit(ctx_file, before, output)
+        return _guard_non_edit_output(output)
 
     def _tool_rewrite_context(self, text: str) -> str:
         if len(text) > self.max_context_chars:
@@ -651,18 +879,109 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
 
+    def _execute_tool_calls(
+        self, tool_calls: list[NativeToolCall], trajectory: Trajectory
+    ) -> tuple[list[NativeToolResult], float]:
+        if self.context_mode != "clm":
+            return super()._execute_tool_calls(tool_calls, trajectory)
+        opened = self._open_context_turn(trajectory)
+        results, reward = super()._execute_tool_calls(tool_calls, trajectory)
+        return self._close_context_turn(trajectory, opened, results), reward
+
+    async def _execute_tool_calls_async(
+        self, tool_calls: list[NativeToolCall], trajectory: Trajectory
+    ) -> tuple[list[NativeToolResult], float]:
+        if self.context_mode != "clm":
+            return await super()._execute_tool_calls_async(tool_calls, trajectory)
+        opened = await asyncio.to_thread(self._open_context_turn, trajectory)
+        results, reward = await super()._execute_tool_calls_async(tool_calls, trajectory)
+        return await asyncio.to_thread(self._close_context_turn, trajectory, opened, results), reward
+
+    def _open_context_turn(self, trajectory: Trajectory) -> tuple[Path, str, str | None] | None:
+        """Append the turns since the last tool reply, this turn's call included, to ``context.md``, keeping any edit
+        made since. Returns the incident, what the file holds and any note; ``None`` when the episode names no case."""
+        try:
+            incident_dir = self._incident_dir_for(trajectory)
+        except ToolCallRefused:
+            return None
+        mirrored = _mirrored_count(trajectory.messages)
+        expected = context_file_text(trajectory.messages[:mirrored])
+        ctx_file, current, note = self._context_as_left(trajectory, incident_dir, expected)
+        written = append_context_blocks(current, trajectory.messages[mirrored:])
+        self._write_context_file(ctx_file, written)
+        return incident_dir, written, note
+
+    def _close_context_turn(
+        self, trajectory: Trajectory, opened: tuple[Path, str, str | None] | None, results: list[NativeToolResult]
+    ) -> list[NativeToolResult]:
+        """A changed ``context.md`` rides on the first reply as the new context; the replies are appended to it."""
+        if opened is None or not results:
+            return results
+        incident_dir, written, opened_note = opened
+        ctx_file, current, closed_note = self._context_as_left(trajectory, incident_dir, written)
+        unedited = context_file_text(trajectory.messages)
+        edited = current != unedited
+        notes = [note for note in (opened_note, closed_note) if note]
+        if edited:
+            notes.append(CONTEXT_CHANGED_NOTE)
+        output = "\n".join([results[0].content, *notes])
+        content = f"{EDIT_PREFIX}{current}{BASH_OUTPUT_MARKER}{output}" if edited else _guard_non_edit_output(output)
+        replies = [replace(results[0], content=content), *results[1:]]
+        reminder = self._context_budget_note([*trajectory.messages, *(reply.to_message() for reply in replies)])
+        if reminder:
+            replies[0] = replace(replies[0], content=f"{replies[0].content}\n{reminder}")
+        recorded = [*trajectory.messages, *(reply.to_message() for reply in replies)]
+        self._write_context_file(ctx_file, context_file_text(recorded))
+        return replies
+
+    def _context_as_left(
+        self, trajectory: Trajectory, incident_dir: Path, before: str
+    ) -> tuple[Path, str, str | None]:
+        """The episode's ``context.md``, its text and no note; or ``before`` and the reason when a command removed the
+        workspace or left the file refused or unreadable. Never raises for what a command did."""
+        previous = self._scratch_dirs.get(id(trajectory))
+        ctx_file = self._scratch_dir_for(trajectory, incident_dir) / CONTEXT_FILENAME
+        if previous is not None and not previous.is_dir():
+            return ctx_file, before, WORKSPACE_LOST_NOTE
+        try:
+            return ctx_file, self._read_context_or_revert(ctx_file, before), None
+        except ToolCallRefused as exc:
+            return ctx_file, before, str(exc)
+        except OSError as exc:
+            self._write_context_file(ctx_file, before)
+            return ctx_file, before, f"[context.md could not be read ({exc.strerror or exc}); it was restored.]"
+
+    def _context_budget_note(self, messages: Sequence[Message]) -> str | None:
+        """The editing reminder near ``context_budget_tokens``, from a character estimate that reads the same in
+        training and evaluation."""
+        if self.context_budget_tokens is None:
+            return None
+        chars = len(json.dumps(self.get_tools_schema())) + sum(
+            len(message.content) + len(json.dumps(message.tool_calls or [])) for message in live_context(messages)
+        )
+        tokens = math.ceil(chars / CHARS_PER_TOKEN_ESTIMATE)
+        if tokens < self.context_budget_tokens - CONTEXT_REMINDER_MARGIN_TOKENS:
+            return None
+        return (
+            f"[Context: about {tokens} of {self.context_budget_tokens} tokens. Edit ./context.md to drop what you no "
+            "longer need; a turn that does not fit ends the episode.]"
+        )
+
     def observation_view(self, messages: Sequence[Message]) -> list[Message]:
-        for index in range(len(messages) - 1, -1, -1):
-            if accepted_edit(messages[index]):
-                original = next(i for i, message in enumerate(messages) if message.role == "user")
-                question = messages[original]
-                notes, cmd_output = extract_edit_notes(messages[index])
-                body = f"{question.content}\n\nYour working notes:\n{notes}"
-                if cmd_output and index == len(messages) - 1:
-                    body += f"\n\nLast command output:\n{cmd_output}"
-                current = replace(question, content=body)
-                messages = [*messages[:original], current, *messages[index + 1 :]]
-                break
+        if self.context_mode == "clm":
+            messages = live_context(messages)
+        else:
+            for index in range(len(messages) - 1, -1, -1):
+                if accepted_edit(messages[index]):
+                    original = next(i for i, message in enumerate(messages) if message.role == "user")
+                    question = messages[original]
+                    notes, cmd_output = extract_edit_notes(messages[index])
+                    body = f"{question.content}\n\nYour working notes:\n{notes}"
+                    if cmd_output and index == len(messages) - 1:
+                        body += f"\n\nLast command output:\n{cmd_output}"
+                    current = replace(question, content=body)
+                    messages = [*messages[:original], current, *messages[index + 1 :]]
+                    break
         view = super().observation_view(messages)
         # Mistral's chat template rejects an assistant turn with empty content and no tool_calls (e.g. a cut-off turn).
         return [

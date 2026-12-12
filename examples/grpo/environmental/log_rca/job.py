@@ -27,12 +27,22 @@ from examples.grpo.environmental.openresearcher.job import (
     verify_run,
 )
 
+MAX_MODEL_LEN = {"ministral": 16384, "inkling": 32768}
+ROLLOUT_MAX_TOKENS = {"ministral": 768, "inkling": 2048}
+
+
+def resolve_context_budget_kwargs(family: str, context_mode: str) -> dict[str, int]:
+    """The clm arm's ``context_budget_tokens``: the served window less one turn's output; no other arm takes one."""
+    if context_mode != "clm":
+        return {}
+    return {"context_budget_tokens": MAX_MODEL_LEN[family] - ROLLOUT_MAX_TOKENS[family]}
+
 
 def _server_args(family: str, model: str, *, tp_size: int | None = None) -> list[str]:
     """Build vLLM serving arguments tuned for high-concurrency multi-turn rollouts."""
     inkling = family == "inkling"
     resolved_tp = tp_size if tp_size is not None else (2 if inkling else 1)
-    max_model_len = "32768" if inkling else "16384"
+    max_model_len = str(MAX_MODEL_LEN[family])
     args = [
         "/opt/rollout/bin/python",
         "-m",
@@ -231,9 +241,10 @@ def make_config(
             "audit_dir": str(run / "edit-captures") if smoke else None,
             "tool_success_reward": 0.0,
             "tool_error_penalty": 0.0,
+            **resolve_context_budget_kwargs(family, context_mode),
         },
         train_on_sampled_tokens=True,
-        rollout_max_tokens=2048 if inkling else 768,
+        rollout_max_tokens=ROLLOUT_MAX_TOKENS[family],
         rollout_max_episode_tokens=65536 if inkling else 32768,
         rollout_temperature=0.7,
         rollout_top_p=0.95,
@@ -522,7 +533,7 @@ def main(
     verify_run(run, smoke)
     if smoke:
         tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
-        verify_engine_edit(run, tokenizer.decode)
+        verify_engine_edit(run, tokenizer.decode, require_working_notes_header=context_mode != "clm")
 
 
 def _run_prepare_cli(argv: list[str]) -> None:

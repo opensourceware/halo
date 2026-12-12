@@ -19,7 +19,7 @@ from huggingface_hub import HfApi, snapshot_download
 
 from examples.grpo.environmental.log_rca.datasets import build_pilot_split
 from examples.grpo.environmental.log_rca.environment import create_environment
-from examples.grpo.environmental.log_rca.job import _server_args
+from examples.grpo.environmental.log_rca.job import ROLLOUT_MAX_TOKENS, _server_args, resolve_context_budget_kwargs
 from examples.grpo.environmental.openresearcher.job import MODELS
 from halo.entrypoints.generic_env_eval import run_generic_env_eval
 from halo.environments.registry import register_environment
@@ -79,7 +79,6 @@ def build_eval_namespace(
     base_url: str = "http://127.0.0.1:8000/v1",
 ) -> argparse.Namespace:
     """Build the ``argparse.Namespace`` consumed by ``halo.entrypoints.generic_env_eval.run_generic_env_eval``."""
-    inkling = family == "inkling"
     return argparse.Namespace(
         env_type="log_rca_clm",
         training_config=None,
@@ -98,6 +97,7 @@ def build_eval_namespace(
                 "prompt_for_edit": False,
                 "tool_success_reward": 0.0,
                 "tool_error_penalty": 0.0,
+                **resolve_context_budget_kwargs(family, context_mode),
             }
         ),
         base_url=base_url,
@@ -109,7 +109,7 @@ def build_eval_namespace(
         max_turns=max_turns,
         temperature=0.7,
         top_p=0.95,
-        max_tokens=2048 if inkling else 768,
+        max_tokens=ROLLOUT_MAX_TOKENS[family],
         request_timeout=240.0,
         max_workers=max_workers,
         output_path=str(output_path),

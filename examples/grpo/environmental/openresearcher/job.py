@@ -155,7 +155,7 @@ def server_args(family, model, smoke):
     ]
 
 
-def verify_engine_edit(run, decode):
+def verify_engine_edit(run, decode, *, require_working_notes_header=True):
     def words(text):
         return " ".join(re.findall(r"\w+", text.casefold()))
 
@@ -164,7 +164,7 @@ def verify_engine_edit(run, decode):
         before = words(decode(record["before_prompt_ids"]))
         after = words(decode(record["after_prompt_ids"]))
         notes = words(record["notes"])
-        if not notes or "your working notes " + notes not in after:
+        if require_working_notes_header and (not notes or "your working notes " + notes not in after):
             continue
         for passage in record["evidence"]:
             tokens = words(passage).split()

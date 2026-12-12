@@ -14,10 +14,15 @@ Ground-truth files (`inject_time.txt`, `root_cause.txt`, `env.json`, `injection.
 ## Tools & Context Editing
 
 - `list_files`, `inspect_file`, `search_logs`, and `run_python` (bounded timeout, truncated stdout, sanitized environment) force the model to filter and aggregate megabyte-scale files programmatically instead of dumping raw logs.
-- Three context-editing ablation arms share the same incident sandbox, `2,400`-char working-note budget, and post-edit prompt format (`--context-mode`):
+- Three working-notes arms share the same incident sandbox, `2,400`-char note budget, and post-edit prompt format: the original task, then the notes under `Your working notes:`, then the turns after the edit (`--context-mode`):
   1. `rewrite_context`: whole-context replacement via `rewrite_context(text)`.
   2. `surgical_tools`: file-editing tools over `./context.md` (`write_context`, `append_context`, `edit_context`, `delete_context_lines`, `read_context`).
   3. `bash_context`: unfettered sandboxed Bash (`run_bash`) editing `./context.md` directly (e.g., `cat`, `printf`, `sed -i`, `awk`) with automatic symlink/size-cap/UTF-8 validation and reversion on violation.
+- `clm` follows the Context Language Models paper (arXiv 2609.37725): `./context.md` holds the live context itself, every turn after the system prompt as a `[[CTX_TURN n role=...]]` block.
+  - With no edit, each new turn is appended to the file and to the prompt alike.
+  - After a `run_bash` or `run_python` command changes the file, the next prompt is the edited file parsed back into turns, followed by the turns recorded after it.
+  - A reminder lands in the tool reply when the context comes within `2,048` tokens of the served window less one turn's output. The token count is estimated from characters, so training and evaluation see the same reminder.
+  - Training needs no change: each turn trains as its own row on the exact prompt the engine saw (`train_on_sampled_tokens`), with the episode's advantage. This is the paper's stepwise GRPO.
 
 ## Launch on AWS EC2 Capacity Block (`cr-0cde642c3152a035a`, 2x H100 Nodes)
 
