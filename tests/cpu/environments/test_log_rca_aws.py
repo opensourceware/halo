@@ -278,3 +278,32 @@ def test_build_launch_plan_forwards_explicit_max_turns() -> None:
     assert "--max-turns 35" in custom_plan["prepare_cmd"][-1]
     assert "--num-generations 4" in custom_plan["prepare_cmd"][-1]
     assert custom_plan["total_episodes"] == 32
+
+
+def test_build_launch_plan_forwards_full_finetune_only_when_asked() -> None:
+    common = {
+        "cluster": _sample_cluster(),
+        "topology": "two-node",
+        "family": "ministral",
+        "mode": "train",
+        "context_mode": "clm",
+        "scratch_dir": "/opt/dlami/nvme",
+    }
+    assert "--full-finetune" not in aws_job.build_launch_plan(run_id="run-lora", **common)["prepare_cmd"][-1]
+    assert "--full-finetune" in aws_job.build_launch_plan(run_id="run-full", lora=False, **common)["prepare_cmd"][-1]
+
+
+def test_build_launch_plan_resumes_the_trainer_only_when_asked() -> None:
+    common = {
+        "cluster": _sample_cluster(),
+        "topology": "single-node",
+        "family": "ministral",
+        "mode": "train",
+        "context_mode": "clm",
+        "scratch_dir": "/opt/dlami/nvme",
+    }
+    checkpoint = "/opt/dlami/nvme/resume/checkpoint-3"
+    resumed = aws_job.build_launch_plan(run_id="run-resumed", resume_from_checkpoint=checkpoint, **common)
+    fresh = aws_job.build_launch_plan(run_id="run-fresh", **common)
+    assert f"recipe.yaml --resume_from_checkpoint={checkpoint} 2>&1" in resumed["train_cmd"][-1]
+    assert "--resume_from_checkpoint" not in fresh["train_cmd"][-1]

@@ -410,6 +410,8 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
 
     requires_answer = True
     rewrites_history_in_view = True
+    TASK_SYSTEM = _BASE_SYSTEM
+    FINAL_SUFFIX = _FINAL_ANSWER_SUFFIX
 
     def __init__(
         self,
@@ -443,6 +445,15 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
         self._scratch_dirs: dict[int, Path] = {}
 
         tools = NativeToolRegistry()
+        self._register_task_tools(tools)
+        self._register_context_tools(tools)
+
+        system = self.TASK_SYSTEM + _CONTEXT_SYSTEM_INSTRUCTIONS[context_mode] + self.FINAL_SUFFIX
+        if prompt_for_edit:
+            system += _DIAGNOSTIC_EDIT_PROMPTS[context_mode]
+        super().__init__(tool_registry=tools, system_prompt=system, max_tool_calls_per_turn=1, **kwargs)
+
+    def _register_task_tools(self, tools: NativeToolRegistry) -> None:
         tools.register(
             NativeTool(
                 "list_files",
@@ -483,12 +494,6 @@ class LogRCAEnvironment(AsyncNativeToolUseEnvironment):
                 handler=self._tool_run_python,
             )
         )
-        self._register_context_tools(tools)
-
-        system = _BASE_SYSTEM + _CONTEXT_SYSTEM_INSTRUCTIONS[context_mode] + _FINAL_ANSWER_SUFFIX
-        if prompt_for_edit:
-            system += _DIAGNOSTIC_EDIT_PROMPTS[context_mode]
-        super().__init__(tool_registry=tools, system_prompt=system, max_tool_calls_per_turn=1, **kwargs)
 
     def _register_context_tools(self, tools: NativeToolRegistry) -> None:
         if self.context_mode == "rewrite_context":

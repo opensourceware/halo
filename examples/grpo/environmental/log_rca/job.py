@@ -20,6 +20,7 @@ from huggingface_hub import HfApi, snapshot_download
 from transformers import AutoTokenizer
 
 from examples.grpo.environmental.log_rca.datasets import build_pilot_split
+from examples.grpo.environmental.log_rca.games import build_games_split
 from examples.grpo.environmental.openresearcher.job import (
     INKLING_RECIPE,
     MODELS,
@@ -29,6 +30,11 @@ from examples.grpo.environmental.openresearcher.job import (
 
 MAX_MODEL_LEN = {"ministral": 16384, "inkling": 32768}
 ROLLOUT_MAX_TOKENS = {"ministral": 768, "inkling": 2048}
+LORA_LEARNING_RATE = 2e-5
+FULL_FINETUNE_LEARNING_RATE = 5e-7
+DOMAINS = ("log_rca", "games")
+# A game needs only its latest board, so the games domain serves and trains a smaller window.
+GAMES_MAX_MODEL_LEN = 8192
 
 
 def resolve_context_budget_kwargs(family: str, context_mode: str) -> dict[str, int]:
@@ -128,6 +134,7 @@ def make_config(
     run: Path,
     smoke: bool,
     context_mode: str = "rewrite_context",
+    domain: str = "log_rca",
     max_steps: int | None = None,
     max_turns: int | None = None,
     data_dir: Path | None = None,
@@ -140,6 +147,7 @@ def make_config(
     steps_per_round: int = 1,
     offload_checkpoints: bool = True,
     zero3: bool = True,
+    lora: bool = True,
     save_steps: int | None = None,
     attn_implementation: str | None = None,
     rollout_server_urls: Sequence[str] | None = None,
@@ -147,8 +155,17 @@ def make_config(
     rollout_group_host: str | None = None,
     rollout_sync_topology: str | None = None,
 ) -> dict:
-    """Build Halo environmental GRPO recipe for Track 1 log/RCA CLM training."""
+    """Build the Halo environmental GRPO recipe for Track 1 clm training on the log/RCA or games domain."""
     inkling = family == "inkling"
+    if domain not in DOMAINS:
+        raise ValueError(f"Unsupported domain {domain!r}; supported domains: {DOMAINS}")
+    if domain == "games" and context_mode != "clm":
+        raise ValueError(f"The games domain runs only the clm arm, got context_mode={context_mode!r}")
+    if inkling and not lora:
+        raise ValueError(
+            "Inkling-2-Small trains LoRA adapters only: frozen_quantized_experts keeps its packed experts frozen, so no "
+            "gradient reaches them. Drop --full-finetune."
+        )
     resolved_ntrain = ntrain if ntrain is not None else (4 if inkling else (1 if smoke else 2))
     # Train batch: default 8 generations/prompt (or caller override); smoke: 4 generations/prompt.
     resolved_num_generations = num_generations if num_generations is not None else (4 if smoke else 8)
@@ -203,20 +220,23 @@ def make_config(
     else:
         config = {
             "use_liger_kernel": False,
-            "use_peft": True,
-            "lora_r": 8,
-            "lora_alpha": 16,
-            "lora_dropout": 0.0,
-            "lora_target_modules": (
-                r".*language_model\.layers\.\d+\."
-                r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
-            ),
             "gradient_checkpointing_kwargs": {"use_reentrant": False, "offload": offload_checkpoints},
             "use_chunked_grpo_logprobs": True,
             # The loss forward only holds the round-start policy when the round feeds one optimizer step.
             "loss_forward_importance_weights": steps_per_round == 1,
             "max_train_row_tokens": 16384,
         }
+        if lora:
+            config.update(
+                use_peft=True,
+                lora_r=8,
+                lora_alpha=16,
+                lora_dropout=0.0,
+                lora_target_modules=(
+                    r".*language_model\.layers\.\d+\."
+                    r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
+                ),
+            )
         if resolved_ntrain > 1:
             config["fsdp_reshard_after_forward"] = zero3
         if attn_implementation:
@@ -257,7 +277,7 @@ def make_config(
         gradient_accumulation_steps=grad_accum,
         steps_per_generation=steps_per_generation,
         num_generations=resolved_num_generations,
-        learning_rate=2e-5,
+        learning_rate=LORA_LEARNING_RATE if lora else FULL_FINETUNE_LEARNING_RATE,
         beta=0.0,
         warmup_steps=0,
         loss_type="dapo",
@@ -270,7 +290,6 @@ def make_config(
         log_phase_times=True,
         output_dir=str(run / "training"),
         save_steps=save_steps or (2 if smoke else (resolved_max_steps if resolved_max_steps > 0 else 10)),
-        save_total_limit=2,
         save_only_model=smoke,
         save_completions=True,
         report_to=resolved_report_to,
@@ -278,6 +297,17 @@ def make_config(
         data_seed=42,
         eval_strategy="no",
     )
+    if domain == "games":
+        environment_kwargs = config["environment_kwargs"]
+        del environment_kwargs["cases_dir"]
+        environment_kwargs["context_budget_tokens"] = GAMES_MAX_MODEL_LEN - ROLLOUT_MAX_TOKENS[family]
+        config.update(
+            max_train_row_tokens=GAMES_MAX_MODEL_LEN,
+            answer_field=None,
+            context_fields=["game_id", "seed", "board_sha", "task_kind"],
+            max_prompt_length=2048,
+            environment_type="textarena_games",
+        )
     if rollout_server_urls:
         # Omit per-entry group_port so rollout_sync_topology='auto' can form a single broadcast NCCL group.
         server_configs = [
@@ -310,6 +340,7 @@ def prepare_run(
     run: Path,
     *,
     context_mode: str = "rewrite_context",
+    domain: str = "log_rca",
     max_steps: int | None = None,
     max_turns: int | None = None,
     eval_steps: int | None = None,
@@ -320,6 +351,7 @@ def prepare_run(
     steps_per_round: int = 1,
     offload_checkpoints: bool = True,
     zero3: bool = True,
+    lora: bool = True,
     save_steps: int | None = None,
     attn_implementation: str | None = None,
     data_dir: Path | None = None,
@@ -337,7 +369,10 @@ def prepare_run(
     local_data_dir = data_dir or (Path("/tmp/log_rca_data") / run.name)
     local_adapter_dir = adapter_dir or (Path("/tmp/log_rca_adapters") / run.name)
     shared_dataset_cache = dataset_cache_dir or (run.parent / "_dataset_cache" if run.parent.is_dir() else None)
-    split_manifest = build_pilot_split(local_data_dir, smoke=smoke, hf_cache_dir=shared_dataset_cache)
+    if domain == "games":
+        split_manifest = build_games_split(local_data_dir)
+    else:
+        split_manifest = build_pilot_split(local_data_dir, smoke=smoke, hf_cache_dir=shared_dataset_cache)
     audit_data_dir = run / "data"
     audit_data_dir.mkdir(exist_ok=True)
     for meta_name in ("train.jsonl", "eval.jsonl", "split_manifest.json"):
@@ -357,6 +392,7 @@ def prepare_run(
         "model_revision": resolved_rev,
         "model_path": model,
         "context_mode": context_mode,
+        "domain": domain,
         "split": split_manifest,
     }
     (run / "sources.json").write_text(json.dumps(sources, indent=2), encoding="utf-8")
@@ -366,6 +402,7 @@ def prepare_run(
         run,
         smoke,
         context_mode=context_mode,
+        domain=domain,
         max_steps=max_steps,
         max_turns=max_turns,
         data_dir=local_data_dir,
@@ -378,6 +415,7 @@ def prepare_run(
         steps_per_round=steps_per_round,
         offload_checkpoints=offload_checkpoints,
         zero3=zero3,
+        lora=lora,
         save_steps=save_steps,
         attn_implementation=attn_implementation,
         rollout_server_urls=rollout_server_urls,
@@ -544,6 +582,7 @@ def _run_prepare_cli(argv: list[str]) -> None:
     parser.add_argument("mode", choices=("smoke", "train"))
     parser.add_argument("run", type=Path)
     parser.add_argument("--context-mode", default="rewrite_context")
+    parser.add_argument("--domain", choices=DOMAINS, default="log_rca")
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--max-turns", type=int, default=None)
     parser.add_argument("--eval-steps", type=int, default=None)
@@ -554,6 +593,7 @@ def _run_prepare_cli(argv: list[str]) -> None:
     parser.add_argument("--steps-per-round", type=int, default=1)
     parser.add_argument("--no-offload", dest="offload_checkpoints", action="store_false")
     parser.add_argument("--zero2", dest="zero3", action="store_false")
+    parser.add_argument("--full-finetune", dest="lora", action="store_false")
     parser.add_argument("--save-steps", type=int, default=None)
     parser.add_argument("--attn-implementation", default=None)
     parser.add_argument("--data-dir", type=Path, default=None)
@@ -570,6 +610,7 @@ def _run_prepare_cli(argv: list[str]) -> None:
         cli.mode,
         cli.run,
         context_mode=cli.context_mode,
+        domain=cli.domain,
         max_steps=cli.max_steps,
         max_turns=cli.max_turns,
         eval_steps=cli.eval_steps,
@@ -580,6 +621,7 @@ def _run_prepare_cli(argv: list[str]) -> None:
         steps_per_round=cli.steps_per_round,
         offload_checkpoints=cli.offload_checkpoints,
         zero3=cli.zero3,
+        lora=cli.lora,
         save_steps=cli.save_steps,
         attn_implementation=cli.attn_implementation,
         data_dir=cli.data_dir,

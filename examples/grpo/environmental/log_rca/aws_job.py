@@ -38,6 +38,10 @@ MODELS = {
     "inkling": "thinkingmachines/Inkling-2-Small",
 }
 CONTEXT_MODES = ("rewrite_context", "clm")
+DOMAINS = ("log_rca", "games")
+# TextArena and the imports it needs that the Halo image lacks; the image has openai, rich, python-dotenv, requests.
+GAMES_PIP_PACKAGES = ("textarena==0.7.4", "nltk==3.10.4", "chess==2.0.0", "websockets==17.4")
+GAMES_MAX_MODEL_LEN = 8192
 GPUS_PER_NODE_BY_INSTANCE = {
     "p5.48xlarge": 8,
     "p5e.48xlarge": 8,
@@ -310,10 +314,12 @@ def build_vllm_serve_args(
     host: str,
     port: int,
     tp_size: int,
+    max_model_len: int | None = None,
 ) -> list[str]:
-    """Build vLLM CLI arguments passed after ``public.ecr.aws/whitecircle/halo:vllm-*`` (ENTRYPOINT ``vllm serve``)."""
+    """Build vLLM CLI arguments passed after ``public.ecr.aws/whitecircle/halo:vllm-*`` (ENTRYPOINT ``vllm serve``);
+    ``max_model_len`` overrides the family's served window."""
     inkling = family == "inkling"
-    max_model_len = "32768" if inkling else "16384"
+    max_model_len = str(max_model_len or (32768 if inkling else 16384))
     args = [
         model_path,
         "--served-model-name",
@@ -395,6 +401,7 @@ def build_vllm_docker_command(
     env_file: str | None = None,
     docker_runtime: str | None = None,
     detached: bool = True,
+    max_model_len: int | None = None,
 ) -> list[str]:
     """Build ``docker run`` for one vLLM rollout container with Halo's required GPU visibility and NCCL/EFA flags.
 
@@ -453,6 +460,7 @@ def build_vllm_docker_command(
             host=bind_host,
             port=port,
             tp_size=len(gpu_slice),
+            max_model_len=max_model_len,
         )
     )
     return cmd
@@ -547,10 +555,12 @@ def build_prepare_argv(
     steps_per_round: int = 1,
     offload_checkpoints: bool = True,
     zero3: bool = True,
+    lora: bool = True,
     save_steps: int | None = None,
     attn_implementation: str | None = None,
     max_turns: int | None = None,
     num_generations: int | None = None,
+    domain: str = "log_rca",
 ) -> list[str]:
     """Build ``python -u -m examples.grpo.environmental.log_rca.job --prepare-only ...`` argv."""
     argv = [
@@ -579,6 +589,8 @@ def build_prepare_argv(
     ]
     if rollout_group_host:
         argv.extend(["--rollout-group-host", rollout_group_host])
+    if domain != "log_rca":
+        argv.extend(["--domain", domain])
     if max_steps is not None:
         argv.extend(["--max-steps", str(max_steps)])
     if max_turns is not None:
@@ -597,6 +609,8 @@ def build_prepare_argv(
         argv.append("--no-offload")
     if not zero3:
         argv.append("--zero2")
+    if not lora:
+        argv.append("--full-finetune")
     if save_steps is not None:
         argv.extend(["--save-steps", str(save_steps)])
     if attn_implementation:
@@ -606,17 +620,25 @@ def build_prepare_argv(
     return argv
 
 
+def pip_install_command(packages: Sequence[str]) -> str:
+    # --no-deps: resolving the packages' own requirements would let pip upgrade what the image pins.
+    return "pip install -q --no-deps " + " ".join(shlex.quote(package) for package in packages)
+
+
 def build_training_inner_script(
     *,
     run_dir: str,
     ntrain: int,
     s3_uri: str | None = None,
     s3_sync_interval_s: int = DEFAULT_S3_SYNC_INTERVAL_S,
+    pip_packages: Sequence[str] = (),
+    resume_from_checkpoint: str | None = None,
 ) -> str:
     """Build the shell script executed inside the detached Halo trainer container.
 
     Captures 10s ``nvidia-smi`` telemetry, optionally syncs checkpoints/TensorBoard logs to S3 periodically and on exit
-    (protecting runs from Capacity Block auto-termination), and runs ``torchrun``.
+    (protecting runs from Capacity Block auto-termination), installs any ``pip_packages`` and runs ``torchrun``,
+    resuming from ``resume_from_checkpoint`` when given.
     """
     q_run = shlex.quote(run_dir)
     lines = [
@@ -649,11 +671,15 @@ def build_training_inner_script(
     else:
         lines.append("cleanup() { kill $GPU_MON_PID 2>/dev/null || true; }")
     lines.append("trap cleanup EXIT")
+    if pip_packages:
+        lines.append(pip_install_command(pip_packages))
     lines.append(
         "torchrun --standalone "
         f"--nproc-per-node={ntrain} "
         "-m examples.grpo.environmental.log_rca.train "
-        f"{q_run}/recipe.yaml 2>&1 | tee {q_run}/train.log"
+        f"{q_run}/recipe.yaml "
+        + (f"--resume_from_checkpoint={shlex.quote(resume_from_checkpoint)} " if resume_from_checkpoint else "")
+        + f"2>&1 | tee {q_run}/train.log"
     )
     return "\n".join(lines)
 
@@ -691,14 +717,22 @@ def build_launch_plan(
     steps_per_round: int = 1,
     offload_checkpoints: bool = True,
     zero3: bool = True,
+    lora: bool = True,
     save_steps: int | None = None,
     attn_implementation: str | None = None,
+    domain: str = "log_rca",
+    resume_from_checkpoint: str | None = None,
 ) -> dict[str, Any]:
     """Compute a complete, deterministic launch plan (nodes, GPU slices, URLs, and container commands)."""
     if topology not in ("two-node", "single-node"):
         raise ValueError(f"Unsupported topology {topology!r}; expected 'two-node' or 'single-node'")
     if context_mode not in CONTEXT_MODES:
         raise ValueError(f"Unsupported context_mode {context_mode!r}; expected one of {CONTEXT_MODES}")
+    if domain not in DOMAINS:
+        raise ValueError(f"Unsupported domain {domain!r}; expected one of {DOMAINS}")
+    if domain == "games" and context_mode != "clm":
+        raise ValueError(f"The games domain runs only the clm arm, got context_mode={context_mode!r}")
+    pip_packages = GAMES_PIP_PACKAGES if domain == "games" else ()
     trainer_image, vllm_image = resolve_images(family, gpu_arch, allow_unsupported_arch=allow_unsupported_arch)
     repo_dir = resolve_remote_repo_dir(cluster.remote_repo_dir, cluster.ssh_user)
 
@@ -786,15 +820,20 @@ def build_launch_plan(
         steps_per_round=steps_per_round,
         offload_checkpoints=offload_checkpoints,
         zero3=zero3,
+        lora=lora,
         save_steps=save_steps,
         attn_implementation=resolved_attn,
+        domain=domain,
     )
+    prepare_inner = " ".join(shlex.quote(arg) for arg in prepare_argv)
+    if pip_packages:
+        prepare_inner = f"{pip_install_command(pip_packages)} && {prepare_inner}"
     prepare_cmd = build_trainer_docker_command(
         container_name=f"{CONTAINER_PREFIX}-prep-{run_id}",
         trainer_image=trainer_image,
         repo_dir=repo_dir,
         scratch_dir=scratch_dir,
-        inner_shell_cmd=" ".join(shlex.quote(arg) for arg in prepare_argv),
+        inner_shell_cmd=prepare_inner,
         gpu_ids=None,
         use_efa=False,
         env_file=env_file,
@@ -815,6 +854,7 @@ def build_launch_plan(
                 "bind_host": server_bind_host,
                 "vllm_image": vllm_image,
                 "use_efa": use_efa,
+                "max_model_len": GAMES_MAX_MODEL_LEN if domain == "games" else None,
             }
         )
 
@@ -823,6 +863,8 @@ def build_launch_plan(
         ntrain=resolved_ntrain,
         s3_uri=s3_uri,
         s3_sync_interval_s=s3_sync_interval_s,
+        pip_packages=pip_packages,
+        resume_from_checkpoint=resume_from_checkpoint,
     )
     train_cmd = build_trainer_docker_command(
         container_name=f"{CONTAINER_PREFIX}-train-{run_id}",
@@ -1332,8 +1374,11 @@ def cmd_launch(args: argparse.Namespace) -> None:
         steps_per_round=args.steps_per_round,
         offload_checkpoints=args.offload_checkpoints,
         zero3=args.zero3,
+        lora=args.lora,
         save_steps=args.save_steps,
         attn_implementation=args.attn_implementation,
+        domain=args.domain,
+        resume_from_checkpoint=args.resume_from_checkpoint,
     )
     if args.dry_run:
         placeholder_model = f"{scratch_dir}/hf/hub/models--{MODELS[args.family].replace('/', '--')}/snapshots/<rev>"
@@ -1353,6 +1398,7 @@ def cmd_launch(args: argparse.Namespace) -> None:
                     use_efa=spec["use_efa"],
                     env_file=remote_env_file,
                     docker_runtime=args.docker_runtime,
+                    max_model_len=spec["max_model_len"],
                 )
             )
             for spec in plan["vllm_specs"]
@@ -1420,6 +1466,7 @@ def cmd_launch(args: argparse.Namespace) -> None:
             env_file=remote_env_file,
             docker_runtime=args.docker_runtime,
             detached=True,
+            max_model_len=spec["max_model_len"],
         )
         _run_ssh(
             server_node,
@@ -1668,8 +1715,7 @@ def cmd_stop(args: argparse.Namespace) -> None:
     if args.run_id:
         filters += f" --filter name={shlex.quote(args.run_id)}"
     stop_cmd = (
-        f"ids=$(docker ps -q {filters}); "
-        '[ -n "$ids" ] && docker stop -t 15 $ids || echo "No matching containers"'
+        f'ids=$(docker ps -q {filters}); [ -n "$ids" ] && docker stop -t 15 $ids || echo "No matching containers"'
     )
     for node in targets:
         if args.dry_run:
@@ -1750,6 +1796,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--family", choices=tuple(MODELS), default="ministral")
     p_launch.add_argument("--mode", choices=("smoke", "train"), default="train")
     p_launch.add_argument("--context-mode", choices=CONTEXT_MODES, default="rewrite_context")
+    p_launch.add_argument(
+        "--domain", choices=DOMAINS, default="log_rca", help="Task domain; games plays TextArena puzzles (clm only)."
+    )
     p_launch.add_argument("--gpu-arch", choices=("hopper", "blackwell"), default="hopper")
     p_launch.add_argument("--allow-unsupported-arch", action="store_true")
     p_launch.add_argument("--run-id", default=None)
@@ -1775,14 +1824,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--s3-sync-interval", type=int, default=DEFAULT_S3_SYNC_INTERVAL_S)
     p_launch.add_argument("--server-ready-timeout", type=int, default=780)
     p_launch.add_argument("--skip-efa-check", action="store_true")
-    p_launch.add_argument(
-        "--steps-per-round", type=int, default=1, help="Optimizer steps each rollout round feeds."
-    )
+    p_launch.add_argument("--steps-per-round", type=int, default=1, help="Optimizer steps each rollout round feeds.")
     p_launch.add_argument(
         "--no-offload", dest="offload_checkpoints", action="store_false", help="Keep layer checkpoints in HBM."
     )
     p_launch.add_argument("--zero2", dest="zero3", action="store_false", help="FSDP2 ZeRO-2 instead of ZeRO-3.")
+    p_launch.add_argument(
+        "--full-finetune", dest="lora", action="store_false", help="Train every Ministral weight instead of LoRA."
+    )
     p_launch.add_argument("--save-steps", type=int, default=None)
+    p_launch.add_argument(
+        "--resume-from-checkpoint", default=None, help="Trainer-container path of a checkpoint to resume from."
+    )
     p_launch.add_argument(
         "--attn-implementation",
         default=None,

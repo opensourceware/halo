@@ -22,6 +22,21 @@ Ground-truth files (`inject_time.txt`, `root_cause.txt`, `env.json`, `injection.
      - A reminder lands in the tool reply when the context comes within `2,048` tokens of the served window less one turn's output. The token count is estimated from characters, so training and evaluation see the same reminder.
      - Training needs no change: each turn trains as its own row on the exact prompt the engine saw (`train_on_sampled_tokens`), with the episode's advantage. This is the paper's stepwise GRPO.
 
+## Puzzle Games Domain
+
+`--domain games` (`clm` arm only) trains on TextArena 0.7.4 single-player puzzles instead of incidents (`games.py`).
+
+- The split draws four puzzles: Sudoku (`Sudoku-v0-easy`), Minesweeper (`Minesweeper-v0-small`), Lights Out and FrozenLake. Each one's layout changes with the seed (Minesweeper's from its first move), shows the whole board after every valid move, and is solvable within 20 moves while keeping only the latest board. Sokoban and Rush Hour are left out because their games run longer.
+- The split takes each game's first 188 unique seeded boards and shuffles them into 150 train and 38 eval boards. It keeps only Sudoku and FrozenLake (`PLAYED_GAMES`), so `data/train.jsonl` has 300 rows and `data/eval.jsonl` has 76. Every game is drawn, so the kept games' boards are the same as when all four are played. One epoch is 300 prompts.
+- The games domain serves and trains an 8,192-token window (`GAMES_MAX_MODEL_LEN`), not the log arm's 16,384.
+- The model plays with `make_move` and edits `./context.md` with `run_python`. Each reply adds a board to the context, so a long game outgrows the window unless the model drops stale boards. The system prompt explains why editing helps and gives `run_python` code that deletes each older board and the move that made it.
+- A solve scores 1. A game lost to a second invalid move in a row scores 0. Any other end of the game scores half of TextArena's completion fraction, for example a FrozenLake hole. A game ends the episode when it ends.
+- An episode that ends before its game, such as a reply without a tool call, scores 0 plus an `unfinished_game` penalty of -0.5 (`unfinished_game_reward`), plus its move terms.
+- Each move adds a term on top: +0.02 for a valid move (`valid_move_reward`) and, by default, 0 for an invalid one (`invalid_move_reward`). Valid moves are paid only up to a Sudoku's blanks or FrozenLake's start-to-goal distance (holes ignored), so walking back and forth earns nothing more.
+- An episode whose turn no longer fits the window scores 0 plus a `context_overflow` penalty of -0.5 (`context_overflow_reward`), plus its move terms.
+- TextArena seeds the process-wide `random`, so games run one call at a time and reseed before each move. A game's draws, such as Minesweeper's mines, then depend only on its seed and the moves played, not on other episodes.
+- `aws_job.py` installs TextArena and its undeclared imports (`GAMES_PIP_PACKAGES`) in the prepare and trainer containers; the Halo image does not ship them.
+
 ## Launch on AWS EC2 Capacity Block (`cr-0cde642c3152a035a`, 2x H100 Nodes)
 
 `aws_job.py` uses Python stdlib + `aws` CLI + `ssh` + `rsync` (no local PyTorch required) and runs separate official ECR Public Docker containers (`public.ecr.aws/whitecircle/halo:hopper-1.3.0` for training and `vllm-0.32.0-1.3.0` for serving) with AWS EFA or intra-node NVLink.
@@ -106,5 +121,6 @@ python -m pytest -q \
   tests/cpu/environments/test_log_rca_clm.py \
   tests/cpu/environments/test_log_rca_eval.py \
   tests/cpu/environments/test_log_rca_aws.py \
+  tests/cpu/environments/test_log_rca_games.py \
   tests/cpu/grpo/test_log_rca_clm_rows.py
 ```

@@ -5,7 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from examples.grpo.environmental.log_rca.evaluate import build_eval_namespace, build_eval_summary
+from examples.grpo.environmental.log_rca import evaluate
+from examples.grpo.environmental.log_rca.evaluate import (
+    _prepare_served_artifact,
+    build_eval_namespace,
+    build_eval_summary,
+)
 from examples.grpo.environmental.log_rca.job import TRAIN_EVAL_DIR, _server_args, make_config, save_train_eval_dataset
 from halo.data.sources.loading import load_dataset_from_source
 
@@ -109,6 +114,11 @@ def test_make_config_feeds_several_optimizer_steps_from_one_round_without_offloa
         make_config("ministral", "dummy/model", tmp_path / "run_bad", smoke=False, max_turns=0)
     with pytest.raises(ValueError, match="num_generations"):
         make_config("ministral", "dummy/model", tmp_path / "run_bad_g", smoke=False, num_generations=1)
+
+
+def test_make_config_keeps_every_checkpoint(tmp_path: Path) -> None:
+    cfg = make_config("ministral", "dummy/model", tmp_path / "run", smoke=False, ntrain=8, save_steps=10)
+    assert cfg.get("save_total_limit") is None
 
 
 def test_make_config_defaults_to_tensorboard_and_auto_enables_wandb_when_key_set(
@@ -238,3 +248,31 @@ def test_build_eval_summary_aggregates_overall_and_dataset_buckets() -> None:
     assert summary["dataset:ops-lite"]["examples"] == 2
     assert summary["dataset:logdx-ci"]["valid_samples"] == 0
     assert summary["dataset:logdx-ci"]["generation_errors"] == 1
+
+
+def test_make_config_full_finetune_trains_every_weight_at_the_full_tuning_rate(tmp_path: Path) -> None:
+    lora = make_config("ministral", "dummy/model", tmp_path / "lora", smoke=False)
+    full = make_config("ministral", "dummy/model", tmp_path / "full", smoke=False, lora=False)
+    assert lora["use_peft"] is True and lora["learning_rate"] == 2e-5
+    assert not any(key == "use_peft" or key.startswith("lora_") for key in full)
+    assert full["learning_rate"] == 5e-7
+    assert full["max_train_row_tokens"] == lora["max_train_row_tokens"]
+    with pytest.raises(ValueError, match="adapters only"):
+        make_config("inkling", "dummy/model", tmp_path / "inkling", smoke=False, lora=False)
+
+
+def test_a_full_checkpoint_serves_as_is_and_an_adapter_is_merged_first(tmp_path: Path, monkeypatch) -> None:
+    full = tmp_path / "checkpoint-10"
+    full.mkdir()
+    with pytest.raises(FileNotFoundError, match="neither a LoRA adapter"):
+        _prepare_served_artifact("ministral", "base/model", full, tmp_path / "work")
+    (full / "config.json").write_text("{}")
+    assert _prepare_served_artifact("ministral", "base/model", full, tmp_path / "work") == (str(full), None)
+    adapter = tmp_path / "checkpoint-20"
+    adapter.mkdir()
+    (adapter / "adapter_config.json").write_text("{}")
+    calls = []
+    monkeypatch.setattr(evaluate.subprocess, "run", lambda argv, check: calls.append(argv))
+    served, _ = _prepare_served_artifact("ministral", "base/model", adapter, tmp_path / "work")
+    assert served == str(tmp_path / "work" / "merged_model")
+    assert calls[0][1] == "scripts/after_training/merge_peft_adapters.py"

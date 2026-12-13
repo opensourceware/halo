@@ -143,6 +143,13 @@ def _prepare_served_artifact(
         )
         return base_model, adapter_out
 
+    if not (checkpoint / "adapter_config.json").is_file():
+        if not (checkpoint / "config.json").is_file():
+            raise FileNotFoundError(
+                f"{checkpoint} holds neither a LoRA adapter (adapter_config.json) nor a full model (config.json); "
+                "pass a complete checkpoint-<step> directory."
+            )
+        return str(checkpoint), None
     merged_out = work_dir / "merged_model"
     if merged_out.exists():
         shutil.rmtree(merged_out)
