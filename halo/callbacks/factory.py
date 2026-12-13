@@ -10,6 +10,7 @@ from halo.callbacks.balancing import BalancingBiasCallback
 from halo.callbacks.efficiency import EfficiencyCallback
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.callbacks.parameter_stats import ParameterStatsCallback
+from halo.callbacks.pinned_host_cache import PinnedHostCacheCallback
 from halo.callbacks.torch_profiler import TorchProfilerCallback
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.moe.balancing import BIAS_UPDATE_MODES, BalancingMode
@@ -44,6 +45,9 @@ def build_run_callbacks(
     callbacks: list[TrainerCallback | type[TrainerCallback]] = [ParameterStatsCallback]
     if generate_callback is not None:
         callbacks.append(generate_callback)
+    gc_kwargs = getattr(training_config, "gradient_checkpointing_kwargs", None) or {}
+    if getattr(training_config, "gradient_checkpointing", False) and gc_kwargs.get("offload"):
+        callbacks.append(PinnedHostCacheCallback())
 
     if args.enable_efficiency_metrics:
         # After TrainingArguments.__post_init__, so the bool is never coerced into the tri-state.
