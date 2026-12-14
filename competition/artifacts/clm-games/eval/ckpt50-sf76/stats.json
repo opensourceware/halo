@@ -10,8 +10,9 @@
    "unfinished": 2,
    "overflow": 1
   },
-  "edit_episodes": 2,
-  "edit_calls": 2,
+  "edit_episodes": 1,
+  "edit_calls": 1,
+  "python_call_episodes": 2,
   "mean_moves": 5.7631578947368425,
   "solve_rate_by_sample": {
    "0": 0.7894736842105263,
@@ -29,8 +30,9 @@
   "outcomes": {
    "lost": 152
   },
-  "edit_episodes": 23,
-  "edit_calls": 24,
+  "edit_episodes": 21,
+  "edit_calls": 22,
+  "python_call_episodes": 23,
   "mean_moves": 4.394736842105263,
   "solve_rate_by_sample": {
    "0": 0.0,

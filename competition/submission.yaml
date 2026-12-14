@@ -54,7 +54,7 @@ base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python3 -m examples.grpo.environmental.log_rca.hf_eval_games manpk/Ministral-3-14B-TextArena-GRPO-step50 --bucket <your-namespace>/halo-games-eval"       # ONE command that reproduces your result
+  command: "python3 -m examples.grpo.environmental.log_rca.hf_eval_games manpk/Ministral-3-14B-CLM-GRPO --bucket <your-namespace>/halo-games-eval"       # ONE command that reproduces your result
   config: "examples/grpo/environmental/log_rca/games-eval.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
@@ -110,7 +110,7 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: "manpk/Ministral-3-14B-TextArena-GRPO-step50"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "manpk/Ministral-3-14B-CLM-GRPO"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
   recipe: "competition/artifacts/clm-games/recipes/stage3-games5-12a3cba1.yaml"            # path of the Halo config you trained with
   command: "python3 examples/grpo/environmental/log_rca/aws_job.py launch --topology single-node --node-index 0 --train-gpus 6 --serve-gpus 2 --vllm-tp 1 --total-episodes 48 --family ministral --mode train --context-mode clm --domain games --full-finetune --save-steps 10 --max-steps 100 --run-id train-ministral-games5-12a3cba1 --report-to tensorboard --remote-env-file /home/ubuntu/halo-private/.env --resume-from-checkpoint /opt/dlami/nvme/resume_ck20/checkpoint-20"           # the training command you ran. Its seed goes in result.seed.
@@ -119,7 +119,7 @@ finetune:
   generated_with: []    # models that generated the data, each as "<service>: <model>"
   eval_command: "python3 -m examples.grpo.environmental.log_rca.hf_eval_games <model> --bucket <your-namespace>/halo-games-eval"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
   eval_data: "manpk/TextArena-Puzzles-GRPO, config sudoku_frozenlake, validation split"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
+  post: "https://x.com/opensourceware/status/2132367135414636573"              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
 # ------------------------------------------------------------------------------------------------------------
@@ -146,7 +146,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -157,7 +157,7 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on: ["https://arxiv.org/abs/2609.37725", "https://github.com/LeonGuertler/TextArena"]       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: "https://huggingface.co/spaces/manpk/clm-puzzle-training"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
@@ -165,7 +165,7 @@ writeup: "https://huggingface.co/spaces/manpk/clm-puzzle-training"         # add
                     # a "Platforms used" section.
 artifacts: ["competition/artifacts/clm-games/recipes", "competition/artifacts/clm-games/training", "competition/artifacts/clm-games/eval"]       # paths with logs, traces or profiles
 agents: [{name: "Claude Code", model: "claude-opus-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "Training ran in three stages, each resuming the previous checkpoint: steps 1-3 on two p5.48xlarge nodes (run 8e6e714f, four games, reward R1), steps 4-20 on one node (run 787f330c, four games, reward R2), and steps 21-50 on one node (run games5-12a3cba1, Sudoku and Frozen Lake, reward R5; finetune.command). Before the last stage, the base and current learning rates saved in checkpoint 20's scheduler state were halved (5e-7 to 2.5e-7 base). The eval command runs on Hugging Face Jobs (one H200 serves the model with vLLM, one CPU job plays the games) and needs an HF token that can run Jobs and a bucket for the outputs; evaluate_games.py alone scores any running vLLM server without a token. Every Frozen Lake eval board is 2 cells from a training board (one hole moved); Sudoku eval boards differ from every training board in at least 60 of 81 cells."           # free form: anything else the judges should know
+notes: "Training ran in three stages, each resuming the previous checkpoint: steps 1-3 on two p5.48xlarge nodes (run 8e6e714f, four games, reward R1), steps 4-20 on one node (run 787f330c, four games, reward R2), and steps 21-50 on one node (run games5-12a3cba1, Sudoku and Frozen Lake, reward R5; finetune.command). Before the last stage, the base and current learning rates saved in checkpoint 20's scheduler state were halved (5e-7 to 2.5e-7 base). The eval command runs on Hugging Face Jobs and produced every reported number: one H200 job serves the model with vLLM 0.32.0 (halo:vllm-0.32.0-1.3.0), and one CPU job in the same network group runs evaluate_games.py in halo:hopper-1.3.0. It needs an HF token that can run Jobs, and a bucket the launcher uses to ship the checkout to the client job and collect summary.json. On a GPU machine, evaluate_games.py --base-url scores a running vLLM server, and --serve <model> starts one itself in an environment that has both vLLM and the Halo eval dependencies (halo:vllm-0.32.0-1.3.0 alone lacks pyarrow); --serve was not verified end to end before the cutoff. TextArena is not in the Halo images and is installed at run time. builds_on: the clm context mode follows the Context Language Models paper, and the games and boards come from TextArena 0.7.4. Every Frozen Lake eval board is 2 cells from a training board (one hole moved); Sudoku eval boards differ from every training board in at least 60 of 81 cells."           # free form: anything else the judges should know
 limitations: "Sudoku got worse under every reward version: checkpoint 50 solves no held-out Sudoku and loses every game to a second invalid move in a row, after about 4 valid moves, instead of running out of context as the base model does. The eval is 38 boards per game with 4 attempts, one training seed, and near-duplicate Frozen Lake layouts. There is no ablation against an append-only context, so the gain is not attributed to context editing."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

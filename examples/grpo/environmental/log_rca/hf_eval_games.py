@@ -12,9 +12,9 @@ from uuid import uuid4
 from huggingface_hub import HfApi, JobStage, Volume, get_token
 
 from examples.grpo.environmental.log_rca.aws_job import (
-    GAMES_MAX_MODEL_LEN,
     GAMES_PIP_PACKAGES,
-    build_vllm_serve_args,
+    GAMES_SERVED_NAME,
+    build_games_vllm_command,
     pip_install_command,
     resolve_images,
     vllm_server_env,
@@ -23,7 +23,6 @@ from examples.grpo.environmental.log_rca.aws_job import (
 logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
-SERVED_NAME = "policy"
 PORT = 8000
 SYNC_EXCLUDE = [".git/*", "*/__pycache__/*", "*.pyc", ".env", "aws_capacity_block_cluster.json", "agent-docs/assets/*"]
 _DONE_STAGES = {JobStage.COMPLETED, JobStage.ERROR, JobStage.CANCELED, JobStage.DELETED}
@@ -45,20 +44,9 @@ def main(cli: argparse.Namespace) -> None:
     api.create_bucket(cli.bucket, private=True, exist_ok=True)
     api.sync_bucket(str(REPO_ROOT), f"hf://buckets/{cli.bucket}/code", exclude=SYNC_EXCLUDE, quiet=True)
     group = f"halo-games-eval-{run}"
-    serve_args = build_vllm_serve_args(
-        family="ministral",
-        model_path=cli.model,
-        served_model_name=SERVED_NAME,
-        host="0.0.0.0",
-        port=PORT,
-        tp_size=1,
-        max_model_len=GAMES_MAX_MODEL_LEN,
-    )
-    if cli.revision:
-        serve_args += ["--revision", cli.revision]
     server = api.run_job(
         image=vllm_image,
-        command=["vllm", "serve", *serve_args],
+        command=build_games_vllm_command(cli.model, cli.revision, host="0.0.0.0", port=PORT),
         env=vllm_server_env("ministral"),
         secrets={"HF_TOKEN": token},
         flavor=cli.flavor,
@@ -75,7 +63,7 @@ def main(cli: argparse.Namespace) -> None:
             "cd /tmp/code",
             pip_install_command(GAMES_PIP_PACKAGES),
             "python -u -m examples.grpo.environmental.log_rca.evaluate_games "
-            f'--base-url "{base_url}" --model {SERVED_NAME} --output-dir /outputs/eval/{shlex.quote(run)} '
+            f'--base-url "{base_url}" --model {GAMES_SERVED_NAME} --output-dir /outputs/eval/{shlex.quote(run)} '
             f"--num-samples {cli.num_samples} --max-workers {cli.max_workers} --num-examples {cli.num_examples}",
         ]
     )

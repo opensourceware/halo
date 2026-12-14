@@ -42,6 +42,7 @@ DOMAINS = ("log_rca", "games")
 # TextArena and the imports it needs that the Halo image lacks; the image has openai, rich, python-dotenv, requests.
 GAMES_PIP_PACKAGES = ("textarena==0.7.4", "nltk==3.10.4", "chess==2.0.0", "websockets==17.4")
 GAMES_MAX_MODEL_LEN = 8192
+GAMES_SERVED_NAME = "policy"
 GPUS_PER_NODE_BY_INSTANCE = {
     "p5.48xlarge": 8,
     "p5e.48xlarge": 8,
@@ -384,6 +385,20 @@ def build_vllm_serve_args(
             ]
         )
     return args
+
+
+def build_games_vllm_command(model: str, revision: str | None, *, host: str, port: int) -> list[str]:
+    """``vllm serve`` for scoring ``model`` on the games domain: one GPU, the games window, served as ``policy``."""
+    args = build_vllm_serve_args(
+        family="ministral",
+        model_path=model,
+        served_model_name=GAMES_SERVED_NAME,
+        host=host,
+        port=port,
+        tp_size=1,
+        max_model_len=GAMES_MAX_MODEL_LEN,
+    )
+    return ["vllm", "serve", *args, *(["--revision", revision] if revision else [])]
 
 
 def vllm_server_env(family: str) -> dict[str, str]:

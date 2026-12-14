@@ -17,7 +17,7 @@ Ministral-3-14B-Instruct-2512 is fully fine-tuned with multi-turn GRPO on TextAr
 
 ## Result
 
-Held-out solve rate (fraction of games solved): 0.2270 for the base model, 0.4243 for checkpoint 50 (`manpk/Ministral-3-14B-TextArena-GRPO-step50`). The eval plays 76 held-out boards with 4 attempts each; each attempt index is one full pass and one repeat. It runs on one H200 with vLLM 0.32.0, CLM mode, an 8,192-token window, 768 tokens per reply, 50 turns, temperature 0.7 and top-p 0.95. Sampling is unseeded, and the training seed is 42.
+Held-out solve rate (fraction of games solved): 0.2270 for the base model, 0.4243 for checkpoint 50 (`manpk/Ministral-3-14B-CLM-GRPO`). The eval plays 76 held-out boards with 4 attempts each; each attempt index is one full pass and one repeat. It runs on one H200 with vLLM 0.32.0, CLM mode, an 8,192-token window, 768 tokens per reply, 50 turns, temperature 0.7 and top-p 0.95. Sampling is unseeded, and the training seed is 42.
 
 - Frozen Lake solve rate: 0.4408 → 0.8486
 - Sudoku solve rate: 0.0132 → 0.0
@@ -27,14 +27,15 @@ Held-out solve rate (fraction of games solved): 0.2270 for the base model, 0.424
 ## How to reproduce
 
 ```bash
-python3 -m examples.grpo.environmental.log_rca.hf_eval_games manpk/Ministral-3-14B-TextArena-GRPO-step50 --bucket <your-namespace>/halo-games-eval
+python3 -m examples.grpo.environmental.log_rca.hf_eval_games manpk/Ministral-3-14B-CLM-GRPO --bucket <your-namespace>/halo-games-eval
 ```
 
-It runs on Hugging Face Jobs: one H200 serves the model and one CPU job plays the games, in about 11 minutes. It needs an HF token that can run Jobs, and a bucket for the outputs. Pass `mistralai/Ministral-3-14B-Instruct-2512-BF16 --revision e4cc03482199411cf0051723b3303e2c6a93c8b6` to score the base model.
+It runs on Hugging Face Jobs in about 11 minutes: one H200 job serves the model with vLLM, and one CPU job plays the 76 boards. It needs an HF token that can run Jobs and a bucket for the checkout and the outputs. Pass `mistralai/Ministral-3-14B-Instruct-2512-BF16 --revision e4cc03482199411cf0051723b3303e2c6a93c8b6` to score the base model. On a GPU machine, `evaluate_games.py --base-url` scores a running vLLM server.
 
 ## What it builds on
 
-<!-- TODO(participant): confirm builds_on before the final push. -->
+- Context Language Models, Shao et al. (https://arxiv.org/abs/2609.37725): the `clm` context mode follows it.
+- TextArena 0.7.4 (https://github.com/LeonGuertler/TextArena): the games and the seeded boards.
 
 ## Limits
 

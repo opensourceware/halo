@@ -36,11 +36,11 @@ Ground-truth files (`inject_time.txt`, `root_cause.txt`, `env.json`, `injection.
 - An episode whose turn no longer fits the window scores 0 plus a `context_overflow` penalty of -0.5 (`context_overflow_reward`), plus its move terms.
 - TextArena seeds the process-wide `random`, so games run one call at a time and reseed before each move. A game's draws, such as Minesweeper's mines, then depend only on its seed and the moves played, not on other episodes.
 - `aws_job.py` installs TextArena and its undeclared imports (`GAMES_PIP_PACKAGES`) in the prepare and trainer containers; the Halo image does not ship them.
-- `evaluate_games.py` plays the 76 held-out boards of `manpk/TextArena-Puzzles-GRPO` (`sudoku_frozenlake/eval.jsonl`) against a running vLLM server, under `games-eval.yaml`. A board counts as solved only when the game says so (`outcome/solve_rate`), since the move bonus can lift an unsolved Sudoku's reward to 1 or above.
+- `evaluate_games.py` plays the 76 held-out boards of `manpk/TextArena-Puzzles-GRPO` (`sudoku_frozenlake/eval.jsonl`) under `games-eval.yaml`, against a running vLLM server (`--base-url`) or one it starts on this machine's GPU (`--serve <model>`, in an environment with both vLLM and the Halo eval dependencies). A board counts as solved only when the game says so (`outcome/solve_rate`), since the move bonus can lift an unsolved Sudoku's reward to 1 or above.
 - `hf_eval_games.py` runs that eval on Hugging Face Jobs: an H200 job serves the model with vLLM, and a CPU job in the same network group runs `evaluate_games.py` and writes `summary.json` and the trajectories to a bucket.
 
   ```bash
-  python3 -m examples.grpo.environmental.log_rca.hf_eval_games manpk/Ministral-3-14B-TextArena-GRPO-step50 --bucket <namespace>/halo-games-eval
+  python3 -m examples.grpo.environmental.log_rca.hf_eval_games manpk/Ministral-3-14B-CLM-GRPO --bucket <namespace>/halo-games-eval
   ```
 
 ## Launch on AWS EC2 Capacity Block (`cr-0cde642c3152a035a`, 2x H100 Nodes)
