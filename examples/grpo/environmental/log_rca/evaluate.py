@@ -185,7 +185,7 @@ def _load_vllm_adapter(
             raise RuntimeError(f"Failed to load adapter {adapter_dir}: HTTP {response.status}")
 
 
-def _wait_for_server_health(base_url: str, *, timeout_seconds: float = 780.0) -> None:
+def wait_for_server_health(base_url: str, *, timeout_seconds: float = 780.0) -> None:
     root = base_url.rstrip("/")
     health_url = f"{root[:-3]}/health" if root.endswith("/v1") else f"{root}/health"
     deadline = time.monotonic() + timeout_seconds
@@ -304,7 +304,7 @@ def main(
     register_environment("log_rca_clm", create_environment)
 
     if base_url is not None:
-        _wait_for_server_health(base_url)
+        wait_for_server_health(base_url)
         if inkling_adapter is not None:
             _load_vllm_adapter(inkling_adapter, base_url=base_url)
         eval_args = build_eval_namespace(

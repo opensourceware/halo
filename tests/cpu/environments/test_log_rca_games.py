@@ -8,7 +8,7 @@ import pytest
 
 from examples.grpo.environmental.log_rca import aws_job, games
 from examples.grpo.environmental.log_rca.job import GAMES_MAX_MODEL_LEN, ROLLOUT_MAX_TOKENS, make_config
-from halo.environments.episodes.episode_keys import EPISODE_ERROR_KEY
+from halo.environments.episodes.episode_keys import EPISODE_ERROR_KEY, solve_verdict
 
 needs_textarena = pytest.mark.skipif(
     importlib.util.find_spec("textarena") is None, reason="TextArena is installed only for the games domain"
@@ -49,6 +49,7 @@ def test_solving_the_board_ends_the_episode_on_the_last_move_with_full_reward() 
     step = env.step(ids, [""], [_move(moves[-1])])[0]
     assert step.done and step.trajectory.total_reward == pytest.approx(1.0 + 0.02 * len(moves))
     assert env.rollout_metrics(step.trajectory)["outcome/exact_match"] == 1.0
+    assert solve_verdict(env.rollout_metrics(step.trajectory)) is True
 
 
 @needs_textarena
@@ -61,6 +62,7 @@ def test_an_episode_that_stops_before_its_game_ends_scores_the_unfinished_penalt
     assert step.trajectory.total_reward == pytest.approx(-0.5 + 0.02 * 2)
     assert env.rollout_metrics(step.trajectory)["game/moves"] == 2.0
     assert env.rollout_metrics(step.trajectory)["game/completion"] == pytest.approx(2 / len(moves))
+    assert solve_verdict(env.rollout_metrics(step.trajectory)) is False
 
 
 @needs_textarena

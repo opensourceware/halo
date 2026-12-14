@@ -1,0 +1,19 @@
+# Generation and environment settings evaluate_games.py scores a model under, pinned to the games training run's.
+model_name_or_path: mistralai/Ministral-3-14B-Instruct-2512-BF16
+model_revision: e4cc03482199411cf0051723b3303e2c6a93c8b6
+environment_type: textarena_games
+max_turns: 50
+environment_kwargs:
+  context_mode: clm
+  prompt_for_edit: false
+  audit_dir: null
+  tool_success_reward: 0.0
+  tool_error_penalty: 0.0
+  context_budget_tokens: 7424
+train_on_sampled_tokens: true
+rollout_max_tokens: 768
+rollout_max_episode_tokens: 32768
+rollout_temperature: 0.7
+rollout_top_p: 0.95
+request_timeout: 240.0
+episode_timeout: 1500.0

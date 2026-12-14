@@ -1,0 +1,62 @@
+{
+  "FrozenLake-v0": {
+    "examples": 38,
+    "samples": 152,
+    "valid_samples": 152,
+    "generation_errors": 0,
+    "mean_reward": 1.0026,
+    "success_rate": 0.8487,
+    "mean_generations": 6.59,
+    "mean_tool_calls": 5.78,
+    "mean_completion_tokens": 1528.9,
+    "length_capped_rate": 0.625
+  },
+  "Sudoku-v0-easy": {
+    "examples": 38,
+    "samples": 152,
+    "valid_samples": 152,
+    "generation_errors": 0,
+    "mean_reward": 0.0351,
+    "success_rate": 0.0,
+    "mean_generations": 5.61,
+    "mean_tool_calls": 4.57,
+    "mean_completion_tokens": 2016.8,
+    "length_capped_rate": 0.8882
+  },
+  "dataset:FrozenLake-v0": {
+    "examples": 38,
+    "samples": 152,
+    "valid_samples": 152,
+    "generation_errors": 0,
+    "mean_reward": 1.0026,
+    "success_rate": 0.8487,
+    "mean_generations": 6.59,
+    "mean_tool_calls": 5.78,
+    "mean_completion_tokens": 1528.9,
+    "length_capped_rate": 0.625
+  },
+  "dataset:Sudoku-v0-easy": {
+    "examples": 38,
+    "samples": 152,
+    "valid_samples": 152,
+    "generation_errors": 0,
+    "mean_reward": 0.0351,
+    "success_rate": 0.0,
+    "mean_generations": 5.61,
+    "mean_tool_calls": 4.57,
+    "mean_completion_tokens": 2016.8,
+    "length_capped_rate": 0.8882
+  },
+  "overall": {
+    "examples": 76,
+    "samples": 304,
+    "valid_samples": 304,
+    "generation_errors": 0,
+    "mean_reward": 0.5189,
+    "success_rate": 0.4243,
+    "mean_generations": 6.1,
+    "mean_tool_calls": 5.17,
+    "mean_completion_tokens": 1772.9,
+    "length_capped_rate": 0.7566
+  }
+}

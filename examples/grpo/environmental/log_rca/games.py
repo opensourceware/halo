@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from examples.grpo.environmental.log_rca.environment import LogRCAEnvironment
-from halo.environments.episodes.episode_keys import COMPLETED_KEY, CONTEXT_KEY, EPISODE_ERROR_KEY
+from halo.environments.episodes.episode_keys import COMPLETED_KEY, CONTEXT_KEY, EPISODE_ERROR_KEY, SOLVE_RATE_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import StepOutcome, Trajectory
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolCallRefused, ToolParameter
@@ -316,6 +316,7 @@ class TextArenaGameEnvironment(LogRCAEnvironment):
         metrics = super().rollout_metrics(trajectory)
         metrics["game/moves"] = float(trajectory.info.get("game_moves", 0))
         metrics["game/completion"] = float(trajectory.info.get("game_completion", 0.0))
+        metrics[SOLVE_RATE_KEY] = metrics["outcome/exact_match"]
         return metrics
 
     def _release_episode(self, episode_id: int) -> None:

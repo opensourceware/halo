@@ -1,0 +1,56 @@
+{
+ "FrozenLake-v0": {
+  "episodes": 152,
+  "boards": 38,
+  "solve_rate": 0.4407894736842105,
+  "mean_reward": 0.5335526315789474,
+  "outcomes": {
+   "solved": 67,
+   "unfinished": 19,
+   "lost": 66
+  },
+  "edit_episodes": 91,
+  "edit_calls": 177,
+  "mean_moves": 4.177631578947368,
+  "solve_rate_by_sample": {
+   "0": 0.47368421052631576,
+   "1": 0.4473684210526316,
+   "2": 0.3684210526315789,
+   "3": 0.47368421052631576
+  },
+  "errors": 0
+ },
+ "Sudoku-v0-easy": {
+  "episodes": 152,
+  "boards": 38,
+  "solve_rate": 0.013157894736842105,
+  "mean_reward": -0.3190789473684211,
+  "outcomes": {
+   "overflow": 130,
+   "lost": 16,
+   "unfinished": 4,
+   "solved": 2
+  },
+  "edit_episodes": 7,
+  "edit_calls": 9,
+  "mean_moves": 6.197368421052632,
+  "solve_rate_by_sample": {
+   "0": 0.02631578947368421,
+   "1": 0.02631578947368421,
+   "2": 0.0,
+   "3": 0.0
+  },
+  "errors": 0
+ },
+ "overall": {
+  "episodes": 304,
+  "solve_rate": 0.22697368421052633,
+  "mean_reward": 0.10723684210526319,
+  "solve_rate_by_sample": {
+   "0": 0.25,
+   "1": 0.23684210526315788,
+   "2": 0.18421052631578946,
+   "3": 0.23684210526315788
+  }
+ }
+}

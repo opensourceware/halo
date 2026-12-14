@@ -386,6 +386,16 @@ def build_vllm_serve_args(
     return args
 
 
+def vllm_server_env(family: str) -> dict[str, str]:
+    """The vLLM settings every rollout server of ``family`` runs with."""
+    env = {"VLLM_SERVER_DEV_MODE": "1", "VLLM_ENFORCE_STRICT_TOOL_CALLING": "0"}
+    if family == "inkling":
+        env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "True"
+    else:
+        env["VLLM_USE_V2_MODEL_RUNNER"] = "1"
+    return env
+
+
 def build_vllm_docker_command(
     *,
     container_name: str,
@@ -408,7 +418,6 @@ def build_vllm_docker_command(
     Always passes ``--gpus all`` and selects GPUs via ``CUDA_VISIBLE_DEVICES`` so cross-container P2P and
     ``single_group`` NCCL weight sync never fail with ``invalid device ordinal``.
     """
-    inkling = family == "inkling"
     cmd = ["docker", "run"]
     if detached:
         cmd.append("-d")
@@ -439,14 +448,9 @@ def build_vllm_docker_command(
         "HF_HOME": f"{scratch_dir}/hf",
         "HF_DATASETS_CACHE": f"{scratch_dir}/hf/datasets",
         "TMPDIR": f"{scratch_dir}/tmp",
-        "VLLM_SERVER_DEV_MODE": "1",
-        "VLLM_ENFORCE_STRICT_TOOL_CALLING": "0",
+        **vllm_server_env(family),
         **(EFA_NCCL_ENV if use_efa else {**LOCAL_NCCL_ENV, "NCCL_P2P_LEVEL": "NVL"}),
     }
-    if inkling:
-        env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "True"
-    else:
-        env["VLLM_USE_V2_MODEL_RUNNER"] = "1"
     for key, value in env.items():
         cmd.extend(["-e", f"{key}={value}"])
 

@@ -1,0 +1,74 @@
+use_liger_kernel: false
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+  offload: true
+use_chunked_grpo_logprobs: true
+loss_forward_importance_weights: true
+max_train_row_tokens: 8192
+fsdp_reshard_after_forward: true
+attn_implementation: flash_attention_3
+model_name_or_path: /opt/dlami/nvme/hf/hub/models--mistralai--Ministral-3-14B-Instruct-2512-BF16/snapshots/e4cc03482199411cf0051723b3303e2c6a93c8b6
+dataset:
+- /opt/dlami/nvme/work_data/train-ministral-games8k-8e6e714f/train.jsonl
+prompt_field: question
+answer_field: null
+context_fields:
+- game_id
+- seed
+- board_sha
+- task_kind
+max_prompt_length: 2048
+environment_type: textarena_games
+max_turns: 50
+environment_kwargs:
+  context_mode: clm
+  prompt_for_edit: false
+  audit_dir: null
+  tool_success_reward: 0.0
+  tool_error_penalty: 0.0
+  context_budget_tokens: 7424
+train_on_sampled_tokens: true
+rollout_max_tokens: 768
+rollout_max_episode_tokens: 32768
+rollout_temperature: 0.7
+rollout_top_p: 0.95
+rollout_actor_budget: 32
+max_concurrent_rollouts: 8
+request_timeout: 240.0
+episode_timeout: 1500.0
+enable_prefetch: true
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+steps_per_generation: 8
+num_generations: 8
+learning_rate: 5.0e-07
+beta: 0.0
+warmup_steps: 0
+loss_type: dapo
+scale_rewards: batch
+drop_degenerate_groups: true
+max_steps: -1
+num_train_epochs: 1
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true
+output_dir: /opt/dlami/nvme/runs/train-ministral-games8k-8e6e714f/training
+save_steps: 3
+save_total_limit: 2
+save_only_model: false
+save_completions: true
+report_to: tensorboard
+seed: 42
+data_seed: 42
+eval_strategy: 'no'
+rollout_server_configs:
+- url: http://172.31.0.165:8000
+  group_host: 172.31.7.203
+- url: http://172.31.0.165:8001
+  group_host: 172.31.7.203
+- url: http://172.31.0.165:8002
+  group_host: 172.31.7.203
+- url: http://172.31.0.165:8003
+  group_host: 172.31.7.203
+rollout_group_port: 51216
+rollout_sync_topology: auto
