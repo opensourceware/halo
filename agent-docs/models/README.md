@@ -22,8 +22,8 @@ The registries behind the matrix: the family specs (`MOE_FAMILY_SPECS`, `halo/mo
 | [GLM-4 MoE Lite](glm4.md) | `glm4_moe_lite` | Yes | Yes | Yes | Yes ⁵ | Yes ¹³ | `examples/sft/glm4/*` |
 | [Laguna S / XS 2.1](laguna.md) | `laguna` | Yes | Yes ⁶ | No | No | Yes ¹³ | `examples/sft/laguna/*` |
 | [Inkling-Small](inkling.md) | `inkling_text` | Yes | Yes | No | No | Yes ¹⁰ ¹³ | `examples/sft/inkling/*` |
-| [Inkling-2-Small](inkling2.md) | `inkling2_text` | Yes ¹⁷ | Yes ⁶ ¹⁷ | No | No | No | `examples/grpo/environmental/inkling2/vllm/*` |
-| [Inkling-2-Mini](inkling2.md#inkling-2-mini) | `inkling2_loop_text` | Yes ¹⁸ | Yes ⁶ ¹⁸ | No | No | No | `examples/sft/inkling2/*` |
+| [Inkling-2-Small](inkling2.md) | `inkling2_text` | Yes ¹⁷ | Yes ⁶ ¹⁷ | No | No | No | `examples/grpo/environmental/inkling2/vllm/inkling2-small-*` |
+| [Inkling-2-Mini](inkling2.md#inkling-2-mini) | `inkling2_loop_text` | Yes ¹⁸ | Yes ⁶ ¹⁸ | No | No | No | `examples/sft/inkling2/*`, `examples/grpo/environmental/inkling2/vllm/inkling2-mini-*` |
 | [Gemma 4 MoE](gemma4.md) | `gemma4` | Yes | Yes | No | No | No | `examples/sft/gemma4/*` |
 | [Bailing MoE / Ling](bailing.md) | `bailing_moe` | Yes | Yes | Yes ⁷ | No | No | `examples/sft/bailing/*` |
 | [LFM-2 MoE](lfm2.md) | `lfm2_moe` | Yes | Yes | No | Yes | No | `examples/sft/lfm2/*` |
@@ -158,7 +158,7 @@ Each family page covers its model-specific caveats (attention quirks, checkpoint
 - [GPT-OSS](gpt-oss.md): 20B/120B, GLU experts and attention sinks.
 - [GLM-4 MoE Lite](glm4.md): LoRA-style attention compression, 64 routed + shared experts.
 - [Laguna](laguna.md): Poolside MoE; its EP layer subclasses GLM-4 MoE Lite's, differing in the top-k weight default and the key spellings between hub and module.
-- [Inkling-2-Mini](inkling2.md#inkling-2-mini): Inkling 2 at 24 layers and 128 experts with layers 6–17 looped three times per forward. Its EP layer, expert counts and FLOPs count every pass.
+- [Inkling-2-Mini](inkling2.md#inkling-2-mini): Inkling 2 at 24 layers and 128 experts with layers 6–17 looped three times per forward. Its EP layer, expert counts and FLOPs count every pass. [Environmental GRPO](inkling2.md#rollouts) trains attention LoRA with vLLM.
 - [Inkling](inkling.md): Thinking Machines multimodal MoE; joint routed+shared router normalization forces a standalone wrapper, and its shipped config runs multi-node EP16.
 - [Inkling 2](inkling2.md): Thinking Machines multimodal MoE, 384 sigmoid-routed experts, relative-logits attention on Halo's FlexAttention kernel; the quantized-only release trains as LoRA over frozen NVFP4/MXFP8 experts.
 - [Gemma 4 MoE](gemma4.md): router outside the EP-wrapped module.

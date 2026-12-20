@@ -52,6 +52,7 @@ _SPEC = ExpertLoraSpec(r=_RANK, alpha=2 * _RANK)
 _ATTENTION = r".*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear"
 _NO_PARALLELISM = SimpleNamespace(is_tp_mode=False, is_pp_mode=False, is_cp_mode=False)
 _INKLING2 = TINY_MOE_VLM_FAMILIES["inkling2"]
+_MINI = TINY_MOE_VLM_FAMILIES["inkling2_loop"]
 
 
 def _output_projection(model: torch.nn.Module) -> str:
@@ -107,10 +108,16 @@ def _published_by_adapter_sync(peft_model, adapter_dir: Path) -> Path:
         fake.close()
 
 
-@pytest.mark.parametrize("experts", [None, _SPEC], ids=["attention", "attention+experts"])
-def test_the_export_of_a_saved_adapter_is_what_adapter_sync_publishes(tmp_path, experts):
-    peft_model = _trained(tmp_path / "base", experts=experts)
+@pytest.mark.parametrize(
+    ("family", "experts"),
+    [(_INKLING2, None), (_INKLING2, _SPEC), (_MINI, None)],
+    ids=["attention", "attention+experts", "mini-attention"],
+)
+def test_the_export_of_a_saved_adapter_is_what_adapter_sync_publishes(tmp_path, family, experts):
+    peft_model = _trained(tmp_path / "base", experts=experts, family=family)
     reject_unadaptable_model(peft_model, _NO_PARALLELISM, VLLMWeightSyncClient)
+    targets = resolve_adapter_serving(peft_model, VLLMWeightSyncClient).packed_targets
+    assert targets == (("mlp", "wo_ud") if experts is not None else ("qkvr", "wo_ud"))
     published = _published_by_adapter_sync(peft_model, tmp_path / "published")
     _save(peft_model, tmp_path / "saved", experts)
 
@@ -153,6 +160,7 @@ def _saved_mixed(tmp_path: Path, family: TinyFamily = _INKLING2) -> Path:
     [
         (TINY_MOE_FAMILIES["gpt_oss"], "sglang", {}, "serves no routed-expert adapter on this model"),
         (TINY_MOE_FAMILIES["qwen3_moe"], "sglang", {}, "serves no routed-expert adapter on this model"),
+        (_MINI, "vllm", {}, "serves no routed-expert adapter on this model"),
         (_INKLING2, "vllm", {EXPERT_LORA_CONFIG_KEY: {"lora_alpha": _RANK}}, "another rank or scaling than the"),
         (
             _INKLING2,
@@ -168,6 +176,7 @@ def _saved_mixed(tmp_path: Path, family: TinyFamily = _INKLING2) -> Path:
     ids=[
         "sglang-experts",
         "sglang-experts-the-base-fuses",
+        "mini-experts",
         "expert-scaling",
         "expert-rank",
         "dora",

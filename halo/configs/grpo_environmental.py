@@ -313,9 +313,10 @@ class AsyncRolloutConfig(
             "help": "Serve a LoRA policy as an adapter beside the frozen base instead of pushing it folded into the "
             "weights: the first sync pushes the base once, and each later sync loads the adapter alone under a new "
             "name that new episodes select. A family whose base no push carries (Inkling 2) is never pushed: its "
-            "servers keep the base they launched with. SGLang launched with --enable-lora, and vLLM for Inkling 2 "
-            "with rollout_adapter_dir and VLLM_ALLOW_RUNTIME_LORA_UPDATING=True; attention and dense-MLP "
-            "projections, plus Inkling 2's routed experts on vLLM. A model it cannot serve is refused at "
+            "servers keep the base they launched with. Launch with --enable-lora. SGLang serves attention and "
+            "dense MLP projections. vLLM serves text attention on Inkling-2-Mini and Inkling-2-Small, plus routed "
+            "experts on Small. Set rollout_adapter_dir and VLLM_ALLOW_RUNTIME_LORA_UPDATING=True for vLLM. "
+            "A model it cannot serve is refused at "
             "startup with the reason. See agent-docs/infrastructure/rollout-servers.md#adapter-sync."
         },
     )

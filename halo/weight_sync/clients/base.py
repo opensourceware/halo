@@ -199,6 +199,9 @@ class WeightSyncClientBase(UpdateStream, ABC):
     PARTIAL_LOAD_REPLY: str | None = None
     # The adapted module names the engine validates and serves, each a dotted suffix of the module's path.
     ADAPTER_SERVABLE_MODULES: tuple[str, ...] = ()
+    # Engines that pack projections can use different names for the launch filter and the adapter directory.
+    ADAPTER_PACKED_TARGETS: Mapping[str, str] = {}
+    ADAPTER_EXPERT_TARGET: str | None = None
     # Whether the engine loads an adapter only from a directory it reads (rollout_adapter_dir).
     ADAPTER_NEEDS_DIRECTORY = False
     # The model types whose routed experts the engine serves an adapter on, as 3D per-expert tensors.

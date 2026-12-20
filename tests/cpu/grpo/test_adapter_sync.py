@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 import torch
+import yaml
 from huggingface_hub import constants
 from peft import LoraConfig, get_peft_model
 from peft.tuners.lora.layer import Linear as LoraLinear
@@ -23,8 +24,10 @@ from transformers import Qwen3Config, Qwen3ForCausalLM
 from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
 from transformers.models.inkling2.modeling_inkling2 import Inkling2SparseMoeBlock
 
+from halo.checkpoint.parallel.adapters import gather_adapter_state
 from halo.checkpoint.weights_source import LOADED_WEIGHTS_REVISION_ATTR
 from halo.distributed.expert_parallel.families.inkling2 import EPInkling2MoELayer
+from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.environments.episodes.messages import Trajectory
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts.engine_wire import build_payload
@@ -44,6 +47,7 @@ from halo.trainers.grpo.rollout.adapter_sync import (
     unservable_adapter_reasons,
 )
 from halo.trainers.grpo.rollout.engine_preflight import AdapterRequirements, verify_adapter_servers
+from halo.trainers.grpo.rollout.weight_push import pushes_base, reject_unsyncable_model
 from halo.weight_sync.adapter_routes import AdapterRoutes
 from halo.weight_sync.adapter_servers import AdapterServers
 from halo.weight_sync.adapter_versions import ADAPTER_NAME_PREFIX, AdapterVersions
@@ -52,7 +56,10 @@ from halo.weight_sync.clients.sglang import SGLangWeightSyncClient
 from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
 from tests.common.adapter_sync import build_adapter_sync
 from tests.common.fake_engines import FakeSGLangServer, FakeVLLMServer
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
+from tests.common.length_deal import loss_host, ragged_round, single_process_accelerator, train_round
 from tests.common.parallelism import single_process_ep_config
+from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
 
 _LORA = {
@@ -1402,18 +1409,93 @@ def _inkling2_peft(family: str, targets: tuple[str, ...]) -> torch.nn.Module:
     return get_peft_model(model, LoraConfig(r=8, lora_alpha=16, target_modules=list(targets))).to(torch.bfloat16)
 
 
-@pytest.mark.parametrize("family", ["inkling2_text", "inkling2"])
+@pytest.mark.parametrize("family", ["inkling2_text", "inkling2", "inkling2_loop_text", "inkling2_loop"])
 def test_inkling2_attention_adapters_reach_the_release_names_vllm_packs(family):
     """vLLM loads Inkling 2's adapters under the release's names and packs wq_du/wk_dv/wv_dv/wr_du into qkvr."""
     model = _inkling2_peft(family, _INKLING2_ATTENTION)
     parallelism = SimpleNamespace(is_tp_mode=False, is_pp_mode=False, is_cp_mode=False)
     assert adapter_sync._unadaptable_reasons(model, parallelism, VLLMWeightSyncClient) == []
-    state = {name: param for name, param in model.named_parameters() if ".lora_" in name}
-    hub = adapter_sync._hub_adapter_state(model, state)
-    hub = {key: value for key, value in hub.items() if ".visual." not in key}
-    layer0 = {key.split(".attn.")[1].split(".")[0] for key in hub if ".layers.0.attn." in key}
-    assert layer0 == {"wq_du", "wk_dv", "wv_dv", "wr_du", "wo_ud"}
-    assert all(".model.llm.layers." in key for key in hub), "the release's layer path"
+    state = gather_adapter_state(model, retain=True)
+    hub, _ = adapter_sync.build_engine_adapter(model, resolve_adapter_serving(model), state, {})
+    # Each pass through Mini's loop reads the same adapter at the physical layer's index.
+    assert hub.keys() == {
+        f"{PEFT_BASE_MODEL_PREFIX}model.llm.layers.{layer}.attn.{projection}.lora_{side}.weight"
+        for layer in range(model.config.get_text_config().num_hidden_layers)
+        for projection in ("wq_du", "wk_dv", "wv_dv", "wr_du", "wo_ud")
+        for side in "AB"
+    }
+
+
+def test_inkling2_mini_environmental_step_updates_the_adapter_on_a_looped_layer():
+    """Follow a policy gradient on the EP1 trainer from the shipped targets through the loop to the next sync."""
+    recipe = REPO_ROOT / "examples/grpo/environmental/inkling2/vllm/inkling2-mini-exam-qa-attention-lora-1gpu.yaml"
+    config = yaml.safe_load(recipe.read_text())
+    torch.manual_seed(0)
+    base = tiny_family_model(TINY_MOE_VLM_FAMILIES["inkling2_loop"])
+    excite_messages(base)
+    base = apply_ep_layers(base, single_process_ep_config())
+    lora = LoraConfig(r=16, lora_alpha=32, target_modules=config["lora_target_modules"])
+    model = get_peft_model(base, lora).to(torch.bfloat16).train()
+    reject_unsyncable_model(model, "vllm", adapter_sync=config["rollout_adapter_sync"])
+    reject_unadaptable_model(model, _NO_PARALLELISM, VLLMWeightSyncClient)
+    assert not pushes_base(model, adapter_sync=True)
+
+    host = loss_host(model, chunks=2, accelerator=single_process_accelerator(), loss_type=config["loss_type"])
+    batch = ragged_round([5, 5], [4, 4], vocab=128, seed=0)
+    batch["advantages"] = torch.tensor([1.0, -1.0])
+    optimizer = torch.optim.SGD(model.parameters(), lr=config["learning_rate"])
+    layer = TINY_INKLING2_LOOP_TEXT["loop_layer_index_start"]
+    projection = model.get_base_model().model.language_model.layers[layer].self_attn.o_proj.linear
+    assert not projection.lora_B["default"].weight.count_nonzero()
+    train_round(host, batch, deal=False)
+    assert all(param.grad is None for param in model.parameters() if not param.requires_grad)
+    optimizer.step()
+
+    state = gather_adapter_state(model, retain=True)
+    wire, _ = adapter_sync.build_engine_adapter(model, resolve_adapter_serving(model), state, {})
+    # LoRA B starts at zero. The output projection's update must reach the server under its release name.
+    delta = wire[f"{PEFT_BASE_MODEL_PREFIX}model.llm.layers.{layer}.attn.wo_ud.lora_B.weight"]
+    assert torch.isfinite(delta).all() and delta.count_nonzero()
+
+
+def test_inkling2_mini_message_gates_are_not_served_as_mlp_projections():
+    model = _inkling2_peft("inkling2_loop_text", ("q_message_gate.down_proj",))
+    with pytest.raises(ValueError, match=r"q_message_gate\.down_proj' is not one") as refusal:
+        reject_unadaptable_model(model, _NO_PARALLELISM, VLLMWeightSyncClient)
+    assert "rollout_adapter_sync: false" not in str(refusal.value)
+
+
+def test_inkling2_small_output_gate_is_served_in_qkvr():
+    model = _inkling2_peft("inkling2_text", ("o_proj.gate_proj",))
+    reject_unadaptable_model(model, _NO_PARALLELISM, VLLMWeightSyncClient)
+    serving = resolve_adapter_serving(model, VLLMWeightSyncClient)
+    assert serving.packed_targets == ("qkvr",)
+    wire, _ = adapter_sync.build_engine_adapter(model, serving, gather_adapter_state(model, retain=True), {})
+    assert wire and all(".attn.gate_attn.lora_" in key for key in wire)
+
+
+@pytest.mark.parametrize(
+    ("targets", "missing"),
+    [(None, None), (["qkvr", "wo_ud"], None), (["wq_du", "wo_ud"], None), (["qkvr"], "wo_ud"), (["wo_ud"], "qkvr")],
+)
+def test_inkling2_mini_preflight_checks_both_vllm_attention_layers(targets, missing):
+    """A successful adapter load can leave a projection unchanged when the server didn't wrap it."""
+    model = _inkling2_peft("inkling2_loop", _INKLING2_ATTENTION)
+    serving = resolve_adapter_serving(model, VLLMWeightSyncClient)
+    needs = build_adapter_requirements(serving, SimpleNamespace(prefetch_active=lambda: False))
+    assert serving.modules == ("linear",)
+    assert needs.modules == ("qkvr", "wo_ud")
+    fake = FakeVLLMServer()
+    try:
+        fake.lora = {"max_lora_rank": 16, "max_loras": 2, "max_cpu_loras": 4, "target_modules": targets}
+        if missing is None:
+            verify_adapter_servers([fake.url], needs, backend="vllm", connection_timeout=5.0)
+        else:
+            with pytest.raises(ValueError, match=rf"--lora-target-modules .* omit \['{missing}'\]") as refusal:
+                verify_adapter_servers([fake.url], needs, backend="vllm", connection_timeout=5.0)
+            assert "rollout_adapter_sync: false" not in str(refusal.value)
+    finally:
+        fake.close()
 
 
 def test_an_adapted_module_the_hub_layout_fuses_or_splits_is_refused():
@@ -1435,6 +1517,12 @@ class _ExpertLoraLayer:
     ("family", "client_cls", "scaling", "reason"),
     [
         ("inkling2_text", VLLMWeightSyncClient, 2.0, None),
+        (
+            "inkling2_loop_text",
+            VLLMWeightSyncClient,
+            2.0,
+            f"{VLLMWeightSyncClient.INKLING2_IMAGE.tag} serves no routed-expert adapter",
+        ),
         ("inkling2_text", VLLMWeightSyncClient, 1.0, "another rank or scaling"),
         (
             "inkling2_text",

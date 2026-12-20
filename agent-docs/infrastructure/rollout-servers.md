@@ -275,9 +275,8 @@ one server and has no such field. Both engines take the join's `rank_offset` and
 
 `rollout_adapter_sync: true` serves a LoRA policy as an adapter beside the frozen base instead of pushing it folded
 into the weights. SGLang takes each version in the request body or from `rollout_adapter_dir`, a directory the trainer
-and every server mount at the same path. vLLM loads it only from `rollout_adapter_dir` and serves an adapter only for
-Inkling 2, the one family validated on it (`adapter_sync_backends` on the family spec). Inkling-2-Mini (`inkling2_loop`)
-lists no backend, so no engine serves it.
+and every server mount at the same path. vLLM loads adapters only from `rollout_adapter_dir` and serves text attention
+LoRA on [Inkling-2-Small and Inkling-2-Mini](../models/inkling2.md#rollouts). Only Small also supports routed-expert LoRA.
 
 - **First sync.** The base goes out as above, adapters left out (`fold_adapters=False`), then the adapter loads. A
   restarted trainer first retires the `halo-adapter-*` versions its predecessor left on the engines and removes every
@@ -307,10 +306,10 @@ lists no backend, so no engine serves it.
   round keep the version they started on. A request with no version published raises, since the engine would serve the
   base. The `isr_engine_reference` re-score names the newest version the same way.
 - **Base no push carries.** A family whose `weight_sync_refusal` is set is never pushed, and runs only on a backend
-  its spec lists in `adapter_sync_backends`: Inkling 2 (frozen NVFP4/MXFP8 experts; attention LoRA, with or without expert LoRA) on vLLM.
+  its spec lists in `adapter_sync_backends`. Both sizes of Inkling 2 list vLLM alone.
   Every server must serve the trainer's launch base from the start, by the match under **Restart**; the preflight
   skips its quantization and MoE-runner checks, and the trainer forms no weight-sync group. A server that serves
-  another base fails the sync. Inkling-2-Mini lists no backend and is refused on every one.
+  another base fails the sync.
 - **Retirement.** After each load the ranks join the versions their episodes still hold, and rank 0 unloads the
   others. An episode cancelled at its deadline can outlive its lease; SGLang's unload then waits for its request.
   On SGLang an unload frees the adapter's slot and its host copy, and GPU memory stays flat, since the adapter pool is
@@ -341,10 +340,12 @@ lists no backend, so no engine serves it.
   `single_group` the group re-forms itself. A server that is down at a sync fails it with the server named.
 - **Launch flags.** `SGLANG_LORA_MAX_RANK` turns the compose flags on ([variables](#sglang)). On vLLM the server needs `--enable-lora`,
   `--max-lora-rank` of at least `lora_r`, `--max-loras` of at least 2, `--max-cpu-loras` of at least `prefetch_depth` + 2
-  and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True` (set in the Inkling 2 image). The startup preflight refuses a server whose rank, module list or loaded
-  limit is too small for the run (`prefetch_depth` + 2 versions are live at once), one with speculative decoding
-  (its draft runs without the adapter), a quantized base or data-parallel replicas. A module outside
-  `--lora-target-modules` is dropped by the engine without a trace, hence the module check (SGLang only).
+  and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True` (set in the Inkling 2 image). The startup preflight checks that
+  the server supports the adapter rank, covers every target and can hold `prefetch_depth` + 2 live versions.
+  Keep speculative decoding and data-parallel replicas off. SGLang's preflight refuses both. A base push requires unquantized weights.
+  Both engines can drop modules outside `--lora-target-modules` silently. The check uses vLLM's packed targets
+  (`qkvr`, `wo_ud` and, for Small's expert adapters, `mlp`) and SGLang's projection names. Give vLLM the
+  module names alone. Halo cannot verify a filter made up of per-layer paths.
   SGLang answers a load past `--max-loaded-loras` with success and unloads its least recently used adapter, and one
   loaded by tensors cannot come back: its requests answer 400 "Failed to implicitly load", which no route reads as a
   missing adapter. The preflight therefore also counts against the limit every adapter an SGLang server lists under a
@@ -357,16 +358,16 @@ lists no backend, so no engine serves it.
 
 Refused at construction, with the reason in the message:
 
-- vLLM for any family but Inkling 2 (not Inkling-2-Mini), vLLM without `rollout_adapter_dir`, and a
+- vLLM outside Inkling-2-Small and Inkling-2-Mini, vLLM without `rollout_adapter_dir`, and a
   `weight_sync_refusal` family on a backend outside its `adapter_sync_backends`
 - `routing_replay: rollout`, a `model_name` that is unset or holds a colon, QLoRA, TP, PP and CP
-- native expert LoRA, which only `halo:vllm-0.34.0rc1.dev1133` serves, on Inkling 2's experts at the attention adapters'
-  rank and scaling ([Inkling 2](../models/inkling2.md#rollouts))
+- native expert LoRA except on [Inkling-2-Small](../models/inkling2.md#rollouts) with `halo:vllm-0.34.0rc1.dev1133`
+  at the attention adapters' rank and scaling
 - a LoRA variant (DoRA and every other `LoraConfig` field PEFT tags as one), `lora_bias`, `modules_to_save`,
   `rank_pattern` and `alpha_pattern`
 - a grown vocabulary, any trainable parameter that is not an adapter, and adapters not in bf16
-- an adapted module other than the attention and dense-MLP linears (`ADAPTER_SERVABLE_MODULES`), and one whose hub
-  name a converter fuses or splits
+- a module outside the engine's `ADAPTER_SERVABLE_MODULES` (text attention on vLLM, attention and dense MLP
+  projections on SGLang) or a module whose hub name a converter fuses or splits
 
 Router bias-update balancing is refused by every weight sync. `tests/gpu/trainers/grpo/test_adapter_sync_e2e.py` runs
 the SGLang path on the pinned 0.5.22 with Qwen3-0.6B, on a server that already holds someone else's adapter and a dead

@@ -146,10 +146,9 @@ class AsyncRolloutMixin:
         if not config.rollout_adapter_sync:
             return
         reject_unadaptable_config(config, getattr(unwrap_framework_wrappers(self.model), "config", None))
-        reject_unadaptable_model(
-            self.model, self.parallelism_config, resolve_weight_sync_client(config.rollout_backend)
-        )
-        serving = resolve_adapter_serving(self.model)
+        client_cls = resolve_weight_sync_client(config.rollout_backend)
+        reject_unadaptable_model(self.model, self.parallelism_config, client_cls)
+        serving = resolve_adapter_serving(self.model, client_cls)
         verify_adapter_servers(
             config.get_server_urls(),
             build_adapter_requirements(serving, config),
@@ -158,7 +157,7 @@ class AsyncRolloutMixin:
         )
         self._pushes_base = pushes_base(self.model, adapter_sync=True)
         self._adapter_versions = AdapterVersions()
-        self._adapter_routes = AdapterRoutes(resolve_weight_sync_client(config.rollout_backend).is_adapter_missing)
+        self._adapter_routes = AdapterRoutes(client_cls.is_adapter_missing)
         self._adapter_sync = AdapterSync(
             serving,
             self._adapter_versions,

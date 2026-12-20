@@ -1,0 +1,72 @@
+# Environmental GRPO on Inkling-2-Mini (26B), closed-book exam QA. One GPU trains text attention LoRA
+# over frozen bf16 experts. A second GPU serves the original quantized release and loads each adapter.
+#   make up-vllm-inkling2 INKLING2_SIZE=mini   # GPU 1, Inkling 2 vLLM image, TP=1
+#     --quantization inkling2 --max-model-len 16384 --moe-backend triton --return-tokens-as-token-ids
+#     --reasoning-parser inkling --enable-auto-tool-choice --tool-call-parser inkling --logprobs-mode processed_logprobs
+#     --enable-lora --max-loras 2 --max-cpu-loras 4 --max-lora-rank 16 --lora-target-modules qkvr wo_ud
+#   make train-inkling2 INKLING2_SIZE=mini     # GPU 0, equivalent to the following in the training image
+#   CUDA_VISIBLE_DEVICES=0 halo launch grpo/environmental <this config> --nproc 1 \
+#     --model_name_or_path=<release dir> --rollout_adapter_dir=<shared adapter dir>
+# agent-docs/models/inkling2.md#rollouts
+
+# --- Model ---
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+pad_token: "<|endoftext|>"
+moe_balancing: none
+
+# --- LoRA (r16, alpha 32, one adapter per projection shared across all passes through a layer) ---
+use_peft: true
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+
+# --- Environment ---
+environment_type: exam_qa
+max_turns: 2
+
+# --- Rollout server ---
+rollout_adapter_sync: true
+rollout_adapter_dir: /mnt/adapters  # at launch, a directory shared with this server alone
+rollout_connection_timeout: 600.0
+request_timeout: 300.0
+rollout_actor_budget: 16
+max_concurrent_rollouts: 16
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_max_tokens: 2048
+rollout_reasoning_end_token: "<|end_message|>"
+enable_prefetch: false
+
+# --- Dataset ---
+dataset:
+- TIGER-Lab/WebInstruct-verified
+test_size: 0.01
+prompt_field: question
+max_prompt_length: null
+
+# --- GRPO ---
+num_generations: 4
+beta: 0.0
+loss_type: dapo
+scale_rewards: batch
+
+# --- Training ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8  # two groups of four trajectories per step
+use_chunked_grpo_logprobs: true
+packed_microbatch_tokens: 8192
+max_train_row_tokens: 4096  # any two turns fit in one packed microbatch
+loss_forward_importance_weights: true
+num_train_epochs: 1.0
+learning_rate: 2.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 10
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Checkpoints and logging ---
+output_dir: checkpoints/env-grpo-inkling2-mini-exam-qa-attention-lora-1gpu
+save_steps: 100
+save_total_limit: 3
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true

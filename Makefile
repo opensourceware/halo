@@ -353,25 +353,39 @@ train: ## run a training config: make train CONFIG=... [METHOD=sft] NPROC=8 EXTR
 # Inkling 2 under rollout_adapter_sync, on the Inkling 2 vLLM image (make build-vllm-inkling2): one release directory
 # and one adapter directory per server port under HALO_SCRATCH, which the server and the trainer mount at the same
 # path. A run's first sync deletes every halo-adapter-* directory in its adapter directory, so two stacks on one host,
-# which the shared host network keeps on distinct ports, need one each. INKLING2_LORA picks LoRA on the text tower's
-# attention or on o_proj and the routed experts; agent-docs/models/inkling2.md#rollouts.
+# which the shared host network keeps on distinct ports, need one each. Both sizes train text attention, and Small
+# can train o_proj and the routed experts together. See agent-docs/models/inkling2.md#rollouts.
 INKLING2_VLLM_IMAGE      ?= halo:vllm-$(VLLM_INKLING2_VERSION)
-INKLING2_DIR             ?= $(scratch_dir)/models/Inkling-2-Small
 INKLING2_ADAPTER_DIR     ?= $(scratch_dir)/adapters-vllm-$(VLLM_PORT)
+INKLING2_SIZE            ?= small
 INKLING2_LORA            ?= attention
+ifneq (,$(filter up-vllm-inkling2 train-inkling2,$(MAKECMDGOALS)))
+ifeq (,$(filter small-attention small-expert mini-attention,$(INKLING2_SIZE)-$(INKLING2_LORA)))
+$(error Use INKLING2_SIZE=small with INKLING2_LORA=attention or expert, or INKLING2_SIZE=mini with INKLING2_LORA=attention)
+endif
+endif
+ifeq ($(INKLING2_SIZE),mini)
+INKLING2_MODEL           := Inkling-2-Mini
+INKLING2_SERVER_DEVICES  ?= 1
+INKLING2_TRAINER_DEVICES ?= 0
+INKLING2_CONFIG          := examples/grpo/environmental/inkling2/vllm/inkling2-mini-exam-qa-attention-lora-1gpu.yaml
+else
+INKLING2_MODEL           := Inkling-2-Small
 INKLING2_SERVER_DEVICES  ?= 2,3
 INKLING2_TRAINER_DEVICES ?= 0,1
+INKLING2_CONFIG          := examples/grpo/environmental/inkling2/vllm/inkling2-small-exam-qa-$(INKLING2_LORA)-lora-ep2.yaml
+endif
+INKLING2_DIR             ?= $(scratch_dir)/models/$(INKLING2_MODEL)
 # The server's tensor-parallel size and the trainer's process count are the lengths of their device lists.
 comma := ,
 device_count = $(words $(subst $(comma), ,$(1)))
-INKLING2_CONFIG           = examples/grpo/environmental/inkling2/vllm/inkling2-small-exam-qa-$(INKLING2_LORA)-lora-ep2.yaml
 # Attention LoRA leaves the experts unwrapped, which spares their LoRA kernels.
 INKLING2_LORA_ARGS        = --enable-lora --max-loras 2 --max-cpu-loras 4 \
   $(if $(filter attention,$(INKLING2_LORA)),--max-lora-rank 16 --lora-target-modules qkvr wo_ud,--max-lora-rank 8)
 
-up-vllm-inkling2: ## download Inkling-2-Small into INKLING2_DIR (once) and serve it from INKLING2_VLLM_IMAGE on INKLING2_SERVER_DEVICES (2,3), port VLLM_PORT, for train-inkling2
+up-vllm-inkling2: ## download and serve Inkling 2 on INKLING2_SERVER_DEVICES (2,3 for Small or 1 for INKLING2_SIZE=mini), port VLLM_PORT
 	mkdir -p $(INKLING2_ADAPTER_DIR)
-	$(DOCKER_RUN) bash -lc "hf download thinkingmachines/Inkling-2-Small --local-dir $(INKLING2_DIR) --quiet"
+	$(DOCKER_RUN) bash -lc "hf download thinkingmachines/$(INKLING2_MODEL) --local-dir $(INKLING2_DIR) --quiet"
 	HALO_SCRATCH=$(scratch_dir) VLLM_IMAGE=$(INKLING2_VLLM_IMAGE) VLLM_MODEL=$(INKLING2_DIR) \
 	  VLLM_TP=$(call device_count,$(INKLING2_SERVER_DEVICES)) \
 	  VLLM_PORT=$(VLLM_PORT) VLLM_CUDA_DEVICES=$(INKLING2_SERVER_DEVICES) \
@@ -379,15 +393,15 @@ up-vllm-inkling2: ## download Inkling-2-Small into INKLING2_DIR (once) and serve
 	  VLLM_EXTRA_ARGS="--quantization inkling2 --max-model-len 16384 $(INKLING2_LORA_ARGS)" \
 	  docker compose -f docker-compose.vllm.yml up -d vllm-server
 
-train-inkling2: EXTRA_DOCKER_ENV = -e CUDA_VISIBLE_DEVICES=$(INKLING2_TRAINER_DEVICES)
-train-inkling2: ## environmental GRPO on Inkling 2 against up-vllm-inkling2 at VLLM_SERVER_URL, on INKLING2_TRAINER_DEVICES (0,1); INKLING2_LORA=attention|expert
+train-inkling2: SERVER_TIER_DOCKER_ENV = -e CUDA_VISIBLE_DEVICES=$(INKLING2_TRAINER_DEVICES)
+train-inkling2: ## environmental GRPO on INKLING2_TRAINER_DEVICES (0,1 for Small or 0 for INKLING2_SIZE=mini), INKLING2_LORA=attention|expert (Small only)
 	$(if $(and $(filter file,$(origin INKLING2_ADAPTER_DIR)),$(filter-out http://localhost:$(VLLM_PORT),$(VLLM_SERVER_URL))),$(error \
 	  VLLM_SERVER_URL=$(VLLM_SERVER_URL) is not http://localhost:$(VLLM_PORT), the server whose adapter directory \
 	  INKLING2_ADAPTER_DIR defaults to, and the trainer's first sync deletes every halo-adapter-* directory in the one it \
 	  publishes into: for a server on this host pass its VLLM_PORT and leave VLLM_SERVER_URL unset, for any other pass \
 	  the INKLING2_ADAPTER_DIR its up-vllm-inkling2 was given))
 	@curl -sf $(VLLM_SERVER_URL)/health >/dev/null || { echo "No Inkling 2 server at $(VLLM_SERVER_URL): make \
-	  up-vllm-inkling2 INKLING2_LORA=$(INKLING2_LORA) (it takes ~5 minutes to load)"; exit 1; }
+	  up-vllm-inkling2 INKLING2_SIZE=$(INKLING2_SIZE) INKLING2_LORA=$(INKLING2_LORA) (it takes ~5 minutes to load)"; exit 1; }
 	$(DOCKER_RUN) bash -lc "halo launch grpo/environmental $(INKLING2_CONFIG) \
 	  --nproc $(call device_count,$(INKLING2_TRAINER_DEVICES)) \
 	  --model_name_or_path=$(INKLING2_DIR) --rollout_adapter_dir=$(INKLING2_ADAPTER_DIR) \

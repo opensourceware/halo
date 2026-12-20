@@ -316,12 +316,11 @@ INKLING2 = MoEFamilySpec(
 )
 # Inkling-2-Mini: Inkling 2's layers, a span of them looped (``loop_config``: each pass restarts from the pre-loop
 # states and reads the previous pass through four message gates per layer). Its checkpoint keeps Inkling 2's
-# expert layout. No engine run serves its adapters, and a replayed selection would need one per pass.
+# expert layout. All passes share the attention adapters, but routing replay would need one selection per pass.
 INKLING2_LOOP = replace(
     INKLING2,
     model_types=("inkling2_loop", "inkling2_loop_text"),
     hub_conversion_keys=("inkling2_loop",),
-    adapter_sync_backends=(),
     supports_routing_replay=False,
 )
 # Inkling 2's attention linears, each in a projection module of its own since transformers 5.24, so LoRA targets the

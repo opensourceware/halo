@@ -140,10 +140,11 @@ def test_a_family_a_row_would_cross_or_misread_is_refused(case, kernels_present)
         reject_unpackable_model(_model(TINY_MOE_FAMILIES[name]), attn)
 
 
-def test_inkling2_packs_on_its_own_kernel_only(kernels_present):
+@pytest.mark.parametrize("family", ["inkling2_text", "inkling2_loop_text"])
+def test_inkling2_packs_on_its_own_kernel_only(family, kernels_present):
     """Its short convolutions read the documents through the family's patches; only its own kernel carries the
     relative logits and sinks and reads the documents off position_ids."""
-    model = _model(TINY_MOE_FAMILIES["inkling2_text"])
+    model = _model(TINY_MOE_FAMILIES[family])
     reject_unpackable_model(model, "inkling2_relative_flex")
     with pytest.raises(ValueError, match="needs an attention backend that reads the row.s documents"):
         reject_unpackable_model(model, "eager")

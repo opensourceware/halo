@@ -12,7 +12,7 @@ import torch
 from transformers import Qwen4MoeTextConfig
 
 from halo.env import parse_flag
-from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, MUSE_SPARK
+from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, INKLING2_LOOP, MUSE_SPARK
 from halo.weight_sync.chunking import describe_chunk
 from halo.weight_sync.clients.base import (
     CLEANUP_TIMEOUT_S,
@@ -49,6 +49,11 @@ _STRICT_TOOL_CALLING_KEY = "VLLM_ENFORCE_STRICT_TOOL_CALLING"
 # Without it the server registers no runtime adapter route, and a load answers 404.
 _RUNTIME_LORA_KEY = "VLLM_ALLOW_RUNTIME_LORA_UPDATING"
 _TOKEN_ID_PREFIX = "token_id:"
+# A --lora-target-modules child wraps its packed parent too (vLLM's Inkling 2 PACKED_MODULES_MAPPING).
+_PACKED_CHILDREN = {
+    "qkvr": ("wq_du", "wr_du", "gate_attn", "attn_sink_proj", "wk_dv", "wv_dv"),
+    "mlp": ("mlp_w13", "mlp_w2"),
+}
 
 
 class VLLMWeightSyncClient(WeightSyncClientBase):
@@ -61,7 +66,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
     INKLING2_IMAGE = EngineImage(
         tag="halo:vllm-0.34.0rc1.dev1133", build="0.34.0rc1.dev1133+g647a76866", make_target="make build-vllm-inkling2"
     )
-    FAMILY_IMAGES = dict.fromkeys(INKLING2.model_types, INKLING2_IMAGE)
+    FAMILY_IMAGES = dict.fromkeys(INKLING2.model_types + INKLING2_LOOP.model_types, INKLING2_IMAGE)
     GROUP_HOST_ENV = "VLLM_GROUP_HOST"
     REPORTS_INSTANCE_ID = True
     CHUNK_STAGER = PackedChunkStager
@@ -102,20 +107,16 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         ". At a tensor-parallel size above 1, restart the server before the next load, which its workers would "
         "answer with this refusal"
     )
-    # The adapted names the engine's packed LoRA layers take. Inkling 2's attention projections are the linears of its
-    # projection modules since transformers 5.24, and the engine packs q/k/v/r into qkvr itself.
-    ADAPTER_SERVABLE_MODULES = (
-        "q_proj",
-        "k_proj",
-        "v_proj",
-        "o_proj",
-        "gate_proj",
-        "up_proj",
-        "down_proj",
-        *INKLING2_ATTENTION_LINEARS,
-    )
-    # Inkling 2's quantized experts take an adapter with Halo's source patch (docker/vllm/patches/patch_vllm_inkling2.py).
+    # vLLM serves Inkling 2's text attention as qkvr and wo_ud. Bare projection names would also admit
+    # Mini's message gates (down_proj) and the vision tower, whose adapters the engine would miss.
+    ADAPTER_PACKED_TARGETS = {
+        f"self_attn.{name}": "wo_ud" if name == "o_proj.linear" else "qkvr"
+        for name in (*INKLING2_ATTENTION_LINEARS, "o_proj.gate_proj")
+    }
+    ADAPTER_SERVABLE_MODULES = tuple(ADAPTER_PACKED_TARGETS)
+    # Only Small's quantized experts have run with the adapter patch (docker/vllm/patches/patch_vllm_inkling2.py).
     ADAPTER_EXPERT_MODEL_TYPES = frozenset(INKLING2.model_types)
+    ADAPTER_EXPERT_TARGET = "mlp"
     UNSERVABLE_MODEL_TYPES = {
         "zaya": f"{ENGINE_RELEASE} ships no Zaya implementation (agent-docs/models/zaya.md)",
         "mistral4": (
@@ -207,6 +208,14 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         model = config.get("model_config", {})
         build, separator, patches = str(env.get(_IDENTITY_KEY) or "").partition("|")
         engine_build = build if separator and build and patches else None
+        lora = config.get("lora_config") or {}
+        targets = lora.get("target_modules")
+        if targets is not None:
+            # Unlike SGLang's "all", vLLM's unrestricted launch leaves target_modules unset.
+            selected = set(targets)
+            selected.discard("all")
+            selected.update(parent for parent, children in _PACKED_CHILDREN.items() if selected.intersection(children))
+            targets = sorted(selected)
         return ServerFlags(
             # A row that names no build, or a build neither tag pins, is not an image this client's wire is checked on.
             toolkit_image=engine_build in {image.build for image in (self.IMAGE, *self.FAMILY_IMAGES.values())},
@@ -224,7 +233,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             scales_llama_4_queries=model["config_format"] == "mistral" if "config_format" in model else None,
             extras={
                 **pick_launch_facts(config, self.LAUNCH_FACTS),
-                "enable_lora": bool(config.get("lora_config")),
+                "enable_lora": bool(lora),
+                **({"lora_target_modules": targets} if targets is not None else {}),
                 **(
                     {RUNTIME_ADAPTER_ROUTES_FACT: parse_flag(str(env[_RUNTIME_LORA_KEY])) is True}
                     if _RUNTIME_LORA_KEY in env

@@ -68,24 +68,34 @@ A resume with the 1.3.0rc2 run's own YAML stops earlier, at the PEFT target chec
 
 ## Rollouts
 
-Environmental GRPO trains LoRA on the release and serves it to vLLM as an adapter (`rollout_adapter_sync`). The server loads the release, NVFP4/MXFP8 experts included, and takes each adapter version by path; the trainer never pushes the base and forms no NCCL group with it ([Adapter sync](../infrastructure/rollout-servers.md#adapter-sync)). Two GPUs serve and two train:
+Environmental GRPO serves text attention LoRA on Inkling-2-Small and Inkling-2-Mini through `rollout_adapter_sync`. vLLM loads the release with its NVFP4/MXFP8 experts and reads each adapter version by path. The trainer forms no NCCL group with the server and never pushes the base ([Adapter sync](../infrastructure/rollout-servers.md#adapter-sync)). The default targets run Small on four GPUs.
 
 ```bash
 make build-vllm-inkling2  # halo:vllm-0.34.0rc1.dev1133, the vLLM tag that serves Inkling 2
 make up-vllm-inkling2      # download the release once, serve it on GPUs 2,3
+curl --retry 90 --retry-connrefused --retry-delay 5 -fsS http://localhost:8000/health
 make train-inkling2        # the trainer on GPUs 0,1, through halo launch
 ```
 
-`INKLING2_LORA=expert` on `up-vllm-inkling2` and `train-inkling2` trains and serves LoRA on the routed experts too. The release and the adapters live under `HALO_SCRATCH` (`INKLING2_DIR`, `INKLING2_ADAPTER_DIR`); `INKLING2_SERVER_DEVICES` and `INKLING2_TRAINER_DEVICES` pick the GPUs, and their lengths set the server's tensor-parallel size and the trainer's process count; `VLLM_PORT` (default 8000) moves the server's port and the URL the trainer dials together.
+For [Mini](#inkling-2-mini), set `INKLING2_SIZE=mini` on both targets. The [exam QA recipe](../../examples/grpo/environmental/inkling2/vllm/inkling2-mini-exam-qa-attention-lora-1gpu.yaml) trains at EP1 on GPU 0 with frozen bf16 experts. GPU 1 serves the same release at TP1. Each of the three passes through a looped layer reads the same attention adapter.
+
+```bash
+make up-vllm-inkling2 INKLING2_SIZE=mini
+curl --retry 90 --retry-connrefused --retry-delay 5 -fsS http://localhost:8000/health
+make train-inkling2 INKLING2_SIZE=mini
+```
+
+Small also supports `INKLING2_LORA=expert` on both targets to train the routed experts with the attention output projection. Both sizes store the release and the adapters under `HALO_SCRATCH` (`INKLING2_DIR`, `INKLING2_ADAPTER_DIR`). The lengths of `INKLING2_SERVER_DEVICES` and `INKLING2_TRAINER_DEVICES` set the server's tensor-parallel size and the trainer's process count. `VLLM_PORT` (default 8000) sets both the server port and the URL the trainer dials.
 
 The adapter directory defaults to `$HALO_SCRATCH/adapters-vllm-<VLLM_PORT>`, one per server port, because a run's first sync deletes every `halo-adapter-*` directory in its `rollout_adapter_dir` ([Adapter sync](../infrastructure/rollout-servers.md#adapter-sync)). `INKLING2_ADAPTER_DIR` on both targets names another directory, which has to sit under `HALO_SCRATCH`, the one volume the server and the trainer mount at the same path. `train-inkling2` stops when `VLLM_SERVER_URL` is anything but `http://localhost:<VLLM_PORT>` and `INKLING2_ADAPTER_DIR` is left at its default. Two hosts that share one `HALO_SCRATCH` volume share the default at the same port: give one its own `INKLING2_ADAPTER_DIR`.
 
-A second stack on the same host passes its own `VLLM_PORT` to both targets and its own `INKLING2_SERVER_DEVICES` and `INKLING2_TRAINER_DEVICES`. Its `train-inkling2` also takes `EXTRA="--port <free port>"`: both trainers run on the host network, and the first holds torchrun's default rendezvous port, 29500. Started from the same checkout with the same `INKLING2_LORA`, it adds `--output_dir=<its own>` to `EXTRA`, since the example's `output_dir` is relative to the checkout. From a checkout directory named like the first stack's (the same checkout, or another clone named `halo`), it runs `up-vllm-inkling2` under its own `COMPOSE_PROJECT_NAME`, since compose names the project after the directory. Without it, the second `up` recreates the first stack's server.
+Give a second stack on the same host separate GPUs and a separate `VLLM_PORT` on both targets. Check `/health` on that port before training. When both trainers use torchrun, pass `EXTRA="--port <free port>"` to the second trainer because the first holds port 29500. A single-process launch such as Mini's default rejects `--port`. Runs from one checkout with the same `INKLING2_SIZE` and `INKLING2_LORA` also need separate `--output_dir` values in `EXTRA`. Use a different `COMPOSE_PROJECT_NAME` for the second stack if the checkout directories have the same name, or Compose will recreate the first server.
 
-The runs are the examples under `examples/grpo/environmental/inkling2/vllm/`:
+The examples in `examples/grpo/environmental/inkling2/vllm/` pair the trainer's targets with vLLM's packed projections.
 
 | Example | LoRA | Server LoRA modules |
 |---|---|---|
+| `inkling2-mini-exam-qa-attention-lora-1gpu.yaml` | r16 on the text tower's q/k/v/r/o | `qkvr`, `wo_ud` |
 | `inkling2-small-exam-qa-attention-lora-ep2.yaml` | r16 on the text tower's q/k/v/r/o | `qkvr`, `wo_ud` |
 | `inkling2-small-exam-qa-expert-lora-ep2.yaml` | r8 on `o_proj.linear` and the routed experts | all |
 
@@ -100,11 +110,11 @@ The server is `halo:vllm-0.34.0rc1.dev1133`, the tag `Dockerfile.vllm` builds on
 
 The configs set five things for this model:
 
-- `pad_token: "<|endoftext|>"`: the release's tokenizer names no pad token, and environmental GRPO pads its batch rows.
-- `rollout_reasoning_end_token: "<|end_message|>"`: the close the server's `inkling` reasoning parser forces when a thinking cap binds ([Forced reasoning closes](../training-methods/async-grpo/objective.md#forced-reasoning-closes)). The default `</think>` is plain text to this tokenizer, so a run that adds a cap raises at trainer construction. Neither example sets a cap.
-- The training shape ([Memory on two B300s](#memory-on-two-b300s)): `per_device_train_batch_size: 1` and `gradient_accumulation_steps: 4`, four trajectories per rank and step, one group of `num_generations: 4`; `packed_microbatch_tokens: 8192`, which packs the step's turn rows into at most four micro-batches; `max_train_row_tokens: 4096`, half that budget, so any two rows share a micro-batch and a rank's eight rows fit the four within it (a row over the cap leaves the batch; uncapped, a round needing more than four is rebalanced into four past the budget); and `use_chunked_grpo_logprobs: true`, which the packing requires.
+- `pad_token: "<|endoftext|>"` pads batch rows with an existing token so the trainer and server keep the same vocabulary.
+- `rollout_reasoning_end_token: "<|end_message|>"`: the close the server's `inkling` reasoning parser forces when a thinking cap binds ([Forced reasoning closes](../training-methods/async-grpo/objective.md#forced-reasoning-closes)). The default `</think>` is plain text to this tokenizer, so a run that adds a cap raises at trainer construction. The examples leave the cap unset.
+- Each step draws two groups of four trajectories. Small splits the groups across two ranks ([Memory on two B300s](#memory-on-two-b300s)), with `gradient_accumulation_steps: 4` per rank. Mini trains both groups on one rank with `gradient_accumulation_steps: 8`. All three recipes use `per_device_train_batch_size: 1` and `use_chunked_grpo_logprobs: true` to pack turn rows into 8,192-token micro-batches. `max_train_row_tokens: 4096` drops longer rows so any two turns fit in one micro-batch.
 - Attention LoRA targets the text tower alone (`'.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'`), since the vision tower's attention also names `q_proj` / `k_proj` / `v_proj`. vLLM packs `wq_du` / `wk_dv` / `wv_dv` / `wr_du` into its `qkvr` layer and serves `wo_ud` apart.
-- Expert LoRA lists its targets, `[o_proj.linear, gate_up_proj, down_proj]`: a regex string drops the expert targets, and these names stay off the vision tower. Expert and attention adapters share one rank and scaling.
+- Small's expert LoRA lists its targets, `[o_proj.linear, gate_up_proj, down_proj]`: a regex string drops the expert targets, and these names stay off the vision tower. Expert and attention adapters share one rank and scaling.
 
 ### Serving a saved adapter
 
@@ -168,11 +178,16 @@ transformers writes every Mini class as a copy of Inkling 2's, so a patch on an 
 - **Every call counted.** A looped layer's EP block dispatches and combines once per pass, and under gradient checkpointing each call is its own frame, which the backward replays once (`tests/cpu/parallelism/test_ep_gc_replay.py`). The expert-load counts add every pass: a looped layer's row of `moe_expert_token_counts.json` sums to tokens × `top_k` × 3, and the record names each layer's passes (`passes_per_layer`, [Callbacks](../training-methods/callbacks.md#expert-token-counts-over-the-run)). The FLOPs model counts a parameter once per call and the attention layout a looped layer once per pass (`halo/models/introspection/loops.py`), so MFU charges the 48 layer calls.
 - **FSDP2.** A later pass hands each looped layer its messages as an fp32 positional input. The looped layer classes declare it (`_fp32_interlayer_residual`, as Zaya's layer does), so the wrap leaves its forward-input cast off and the messages stay fp32, as on one process. A ZeRO-2 unit never pairs a looped layer with an unlooped one, since its hooks gather at the first layer and reduce after the last (`tests/cpu/parallelism/test_fsdp2_inkling2_loop.py`).
 - **Packing.** The relative-flex kernel and the convolution patches keep each packed document apart on Mini as on Small, and `inkling2_relative_flex` warms Mini's attention classes at load. `tests/cpu/models/test_inkling2_relative_flex.py` and its GPU row run both families.
-- **Refused by name:** PP (`Inkling2LoopTextModel`: each pass restarts from states a stage split does not carry), CP (the short convolutions), TP and MTP, as on Small, all before the weights load. Routing replay and adapter sync are refused too: a replayed selection would need one per pass, and no engine run has served Mini's adapters. `gradient_checkpointing_plan: auto` refuses it, as an unchecked looped layer keeps one activation set per pass.
+- **Environmental GRPO.** [Mini's vLLM recipe](#rollouts) trains the text tower's attention. The server takes one set of LoRA weights per physical layer. Keep the message gates and routed experts frozen.
+- **Unsupported combinations.** Mini refuses PP because a stage split would lose the states each pass restarts from. It also refuses CP, TP and MTP before loading weights. Routing replay would need a separate selection for each pass. `gradient_checkpointing_plan: auto` refuses Mini because each looped layer without checkpointing keeps one activation set per pass.
 
 `tests/cpu/models/test_inkling2_loop.py` checks the patches reach Mini's classes, the message read against upstream's eager attention, one expert call per pass and one recompute per call, the counts (from both callbacks), FLOPs with and without LoRA and layout per call, and the refusals. `tests/cpu/models/test_inkling2_loop_stock_parity.py` checks the patched model's logits and gradients against stock transformers in fp32.
 
 ## Measured
+
+On two B200s, the [Mini recipe](#rollouts) ran four steps on the first 128 WebInstruct-verified examples (126 train, 2 held out), then resumed from step 4 for two more. One GPU trained 7,716,864 LoRA parameters at EP1 and one served the quantized release at TP1. The run saved every step and set `warmup_steps: 0`.
+
+Of 48 rollouts, 23 hit a generation limit. Four rounds had constant rewards within each group. Steps 4 and 6 had gradient norms of 0.0979 and 0.0859. All 60 LoRA B matrices in the loop had nonzero entries after step 4. The resumed trainer published the same 240 tensors as [the checkpoint export](#rollouts). On four prompts sent individually, the two adapters returned identical next-token logprobs and both differed from the initial adapter.
 
 The DAPO-Math run below ran without gradient checkpointing on the decoder layers, so its forward and backward time is not a checkpointed run's. The examples' runs ran with it, TRL's default for GRPO.
 
@@ -190,7 +205,7 @@ The attention example ran 16 steps of 8 rollouts on WebInstruct-verified at EP2 
 
 The expert example, run the same way, peaked at 232.4 GiB allocated on its largest micro-batch of 7,703 tokens (245.5 GiB in `nvidia-smi`). A step took 24.4–88.1 s: the rollout 8.0–60.4 s, training 3.7–15.3 s and the adapter sync 8.3–19.3 s, which publishes the 4.8 GB adapter and loads it on the server.
 
-Each shipped example also ran 16 rounds against `halo:vllm-0.34.0rc1.dev1133` on four B300s with driver 580.159.03. Two GPUs served at TP=2 and two trained at EP2 on the 1.3.0 Blackwell image with a checkout that expects this server tag. The containers ran offline on a local copy of WebInstruct-verified's parquet.
+Each Small example also ran 16 rounds against `halo:vllm-0.34.0rc1.dev1133` on four B300s with driver 580.159.03. Two GPUs served at TP=2 and two trained at EP2 on the 1.3.0 Blackwell image with a checkout that expects this server tag. The containers ran offline on a local copy of WebInstruct-verified's parquet.
 
 The examples ran as shipped with `--max_steps=16`: eight rollouts per round in two groups of four, up to 2,048 generated tokens, packed micro-batches of up to 8,192 tokens, attention LoRA r16 and expert LoRA r8. Preflight accepted the engine build, Triton MoE backend, `inkling2` quantization and runtime adapter routes. Each run loaded a new adapter in all 16 rounds, with 480 tensors for attention and 288 for expert LoRA. Every loss was finite and both runs exited 0. In 11 rounds per run every group had a single reward, so only five steps per run carried a gradient.
 

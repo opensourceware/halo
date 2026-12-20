@@ -150,6 +150,19 @@ def test_ranks_spread_a_narrow_round_over_the_servers(ranks, servers, rows):
         assert sum(round_load) == len(ranks) * rows
 
 
+async def test_serializing_the_rollout_actor_opens_no_http_client_on_the_driver():
+    """Ray exports the actor class on the trainer's event loop. Only the worker owns a session it can close."""
+    ray.cloudpickle.dumps(EnvironmentActor.__ray_metadata__.modified_class)
+    assert "_http_client" not in vars(EnvironmentActor)
+
+    actor = _make_actor("exam_qa")
+    client = actor._http_client
+    assert actor._http_client is client and not client.closed
+    await actor.shutdown()
+    assert client.closed
+    await actor.shutdown()
+
+
 async def test_rollout_manager_start_shutdown():
     try:
         if ray.is_initialized():

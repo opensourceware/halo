@@ -63,7 +63,7 @@ from halo.weight_sync.adapter_payload import (
 from halo.weight_sync.adapter_routes import AdapterRoutes
 from halo.weight_sync.adapter_servers import AdapterServers
 from halo.weight_sync.adapter_versions import ADAPTER_NAME_PREFIX, AdapterVersions
-from halo.weight_sync.clients.base import ServedBase
+from halo.weight_sync.clients.base import ServedBase, WeightSyncClientBase
 from halo.weight_sync.registry import resolve_weight_sync_client
 
 logger = logging.getLogger(__name__)
@@ -77,6 +77,8 @@ class AdapterServing(NamedTuple):
     scaling: float
     # The suffixes of the adapted modules.
     modules: tuple[str, ...]
+    # A packed engine's launch targets. The adapter file still names the original linears.
+    packed_targets: tuple[str, ...] = ()
 
 
 class BasePlan(NamedTuple):
@@ -159,10 +161,7 @@ def reject_unadaptable_config(async_config: AsyncRolloutConfig, model_config=Non
             f"request's 'model' as '<base>:<adapter>' and would split the name"
         )
     if reasons:
-        raise ValueError(
-            "rollout_adapter_sync cannot serve this run: " + "; ".join(reasons) + ". Set rollout_adapter_sync: false "
-            "to push the adapters folded into the weights."
-        )
+        raise ValueError("rollout_adapter_sync cannot serve this run: " + "; ".join(reasons) + ".")
 
 
 def _adapted_modules(model: torch.nn.Module) -> dict[str, LoraLayer]:
@@ -350,11 +349,7 @@ def reject_unadaptable_model(model: torch.nn.Module, parallelism_config: Paralle
     weights; names every reason."""
     reasons = _unadaptable_reasons(unwrap_framework_wrappers(model), parallelism_config, client_cls)
     if reasons:
-        raise ValueError(
-            "rollout_adapter_sync cannot serve this model's adapters: "
-            + "; ".join(reasons)
-            + ". Set rollout_adapter_sync: false to push the adapters folded into the weights."
-        )
+        raise ValueError("rollout_adapter_sync cannot serve this model's adapters: " + "; ".join(reasons) + ".")
 
 
 def build_adapter_serving(config: Mapping, module_names: Iterable[str]) -> AdapterServing:
@@ -363,14 +358,27 @@ def build_adapter_serving(config: Mapping, module_names: Iterable[str]) -> Adapt
     return AdapterServing(rank=config["r"], scaling=_attention_lora_spec(config).scaling, modules=modules)
 
 
-def resolve_adapter_serving(model: torch.nn.Module) -> AdapterServing:
+def resolve_adapter_serving(
+    model: torch.nn.Module, client_cls: type[WeightSyncClientBase] = WeightSyncClientBase
+) -> AdapterServing:
     peft_model = find_peft_model(unwrap_framework_wrappers(model))
-    return build_adapter_serving(peft_model.peft_config["default"].to_dict(), _adapted_modules(peft_model))
+    adapted = _adapted_modules(peft_model)
+    serving = build_adapter_serving(peft_model.peft_config["default"].to_dict(), adapted)
+    targets = {
+        target
+        for suffix, target in client_cls.ADAPTER_PACKED_TARGETS.items()
+        if any(name.endswith(f".{suffix}") for name in adapted)
+    }
+    if client_cls.ADAPTER_EXPERT_TARGET and model_has_expert_lora(model):
+        targets.add(client_cls.ADAPTER_EXPERT_TARGET)
+    return serving._replace(packed_targets=tuple(sorted(targets)))
 
 
 def build_adapter_requirements(serving: AdapterServing, async_config: AsyncRolloutConfig) -> AdapterRequirements:
     return AdapterRequirements(
-        rank=serving.rank, modules=serving.modules, live_versions=resolve_live_versions(async_config)
+        rank=serving.rank,
+        modules=serving.packed_targets or serving.modules,
+        live_versions=resolve_live_versions(async_config),
     )
 
 

@@ -16,7 +16,7 @@ import types
 import pytest
 
 from halo.configs.grpo_environmental import AsyncRolloutConfig
-from halo.models.moe.family_specs import INKLING2
+from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 from halo.trainers.grpo.rollout.engine_preflight import ServerRequirements, verify_server_flags
 from halo.weight_sync.clients.base import EngineImage
 from halo.weight_sync.clients.vllm import _IDENTITY_KEY, VLLMWeightSyncClient
@@ -29,6 +29,7 @@ PATCHES_DIR = REPO_ROOT / "docker/vllm/patches"
 SPLIT_GUARD = "vllm_topp_split_guard_patch"
 QSA_ORDER = "patch_vllm_qsa_order"
 RELEASE, INKLING2_TAG = VLLMWeightSyncClient.IMAGE, VLLMWeightSyncClient.INKLING2_IMAGE
+INKLING2_TYPES = INKLING2.model_types + INKLING2_LOOP.model_types
 PATCHES = "vllm_layerwise_reload_patch"
 
 
@@ -114,6 +115,45 @@ def _dry_run_inkling2(*overrides: str) -> tuple[str, str]:
     """The commands ``make -n`` prints for ``up-vllm-inkling2`` and ``train-inkling2``."""
     serve, train = (_make_dry_run(target, *overrides).stdout for target in ("up-vllm-inkling2", "train-inkling2"))
     return serve, train
+
+
+@pytest.mark.parametrize(
+    ("overrides", "release", "recipe", "trainer", "server", "ranks"),
+    [
+        ((), "Small", "small-exam-qa-attention-lora-ep2", "0,1", "2,3", 2),
+        (("INKLING2_LORA=expert",), "Small", "small-exam-qa-expert-lora-ep2", "0,1", "2,3", 2),
+        (("INKLING2_SIZE=mini",), "Mini", "mini-exam-qa-attention-lora-1gpu", "0", "1", 1),
+    ],
+)
+def test_inkling2_targets_pair_the_release_and_recipe(overrides, release, recipe, trainer, server, ranks):
+    serve, train = _dry_run_inkling2(*overrides)
+    path = f"/scratch/models/Inkling-2-{release}"
+    assert f"hf download thinkingmachines/Inkling-2-{release} --local-dir {path} " in serve
+    assert f"VLLM_MODEL={path} " in serve and f"--model_name_or_path={path} " in train
+    assert f"VLLM_CUDA_DEVICES={server} " in serve and f"VLLM_TP={ranks} " in serve
+    assert f"-e CUDA_VISIBLE_DEVICES={trainer} " in train and f"--nproc {ranks} " in train
+    config = f"examples/grpo/environmental/inkling2/vllm/inkling2-{recipe}.yaml"
+    assert config in train and (REPO_ROOT / config).is_file()
+    if "attention" in recipe:
+        assert "--max-lora-rank 16 --lora-target-modules qkvr wo_ud" in serve
+    else:
+        assert "--max-lora-rank 8" in serve and "--lora-target-modules" not in serve
+
+
+def test_extra_docker_flags_keep_the_mini_trainer_on_its_device():
+    _, train = _dry_run_inkling2(
+        "INKLING2_SIZE=mini", "INKLING2_TRAINER_DEVICES=3", "EXTRA_DOCKER_ENV=-e HF_HUB_OFFLINE=1"
+    )
+    assert "-e HF_HUB_OFFLINE=1 " in train
+    assert "-e CUDA_VISIBLE_DEVICES=3 " in train and "--nproc 1 " in train
+
+
+@pytest.mark.parametrize("target", ["up-vllm-inkling2", "train-inkling2"])
+@pytest.mark.parametrize("overrides", [("INKLING2_SIZE=unknown",), ("INKLING2_SIZE=mini", "INKLING2_LORA=expert")])
+def test_an_unknown_or_unsupported_inkling2_recipe_is_refused_before_launch(target, overrides):
+    run = _make_dry_run(target, *overrides, check=False)
+    assert run.returncode and "INKLING2_" in run.stderr
+    assert "hf download" not in run.stdout and "halo launch" not in run.stdout
 
 
 @pytest.mark.parametrize(("server", "trainer"), [("2,3", "0,1"), ("4,5,6,7", "0,1,2,3"), ("7", "0,1,2,3,4,5")])
@@ -316,7 +356,7 @@ def _verify(server, model_types) -> None:
     verify_server_flags([server.url], needs, backend=VLLMWeightSyncClient.BACKEND_KEY, connection_timeout=5.0)
 
 
-@pytest.mark.parametrize("model_types", [("qwen3_5_moe",), (), *[(each,) for each in INKLING2.model_types]])
+@pytest.mark.parametrize("model_types", [("qwen3_5_moe",), (), *[(each,) for each in INKLING2_TYPES]])
 def test_a_family_passes_the_preflight_on_its_own_tag(server, model_types):
     server.identity = f"{VLLMWeightSyncClient.image_for(model_types).build}|{PATCHES}"
     _verify(server, model_types)
@@ -327,6 +367,7 @@ def test_a_family_passes_the_preflight_on_its_own_tag(server, model_types):
     [
         (("inkling2",), RELEASE, INKLING2_TAG),
         (("inkling2", "inkling2_text"), RELEASE, INKLING2_TAG),
+        (("inkling2_loop", "inkling2_loop_text"), RELEASE, INKLING2_TAG),
         (("qwen3_5_moe",), INKLING2_TAG, RELEASE),
         (("glm5_next",), INKLING2_TAG, RELEASE),
         ((), INKLING2_TAG, RELEASE),
@@ -364,9 +405,9 @@ def test_each_script_tells_the_preflight_the_model_s_types(script):
 
 def test_only_a_family_no_push_reaches_is_served_from_another_tag():
     """Group formation takes the release build alone, which holds while every family on another tag pushes no base."""
-    assert set(VLLMWeightSyncClient.FAMILY_IMAGES) == set(INKLING2.model_types)
+    assert set(VLLMWeightSyncClient.FAMILY_IMAGES) == set(INKLING2_TYPES)
     assert set(VLLMWeightSyncClient.FAMILY_IMAGES.values()) == {INKLING2_TAG}
-    assert INKLING2.weight_sync_refusal is not None
+    assert all(family.weight_sync_refusal is not None for family in (INKLING2, INKLING2_LOOP))
 
 
 if __name__ == "__main__":

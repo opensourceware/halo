@@ -271,8 +271,8 @@ def _adapter_refusals(
     served = facts.get("lora_target_modules")
     if served is not None and "all" not in served and (missing := sorted(set(needs.modules) - set(served))):
         refusals.append(
-            f"its --lora-target-modules {sorted(served)} omit {missing}, which the engine would drop from the adapter "
-            f"without a trace."
+            f"its --lora-target-modules {sorted(served)} omit {missing}. Include these module names in the launch "
+            "flags so the engine covers the full adapter."
         )
     loaded = facts.get("max_loaded_loras")
     short = loaded is not None and int(loaded) < needs.live_versions
@@ -291,8 +291,7 @@ def _adapter_refusals(
         refusals.append("it serves with speculative decoding, whose draft runs without the adapter.")
     if int(facts.get("dp_size") or 1) != 1:
         refusals.append("it runs data-parallel replicas, which cannot load an adapter at runtime.")
-    remedy = f" {client_cls.ADAPTER_FLAGS_REMEDY}, or set rollout_adapter_sync: false."
-    refusals = [refusal + remedy for refusal in refusals]
+    refusals = [f"{refusal} {client_cls.ADAPTER_FLAGS_REMEDY}." for refusal in refusals]
     if loaded is not None and not short and foreign and int(loaded) - len(foreign) < needs.live_versions:
         refusals.append(
             f"it holds {len(foreign)} adapter(s) this toolkit did not load ({', '.join(sorted(foreign))}), which leave "
@@ -304,8 +303,7 @@ def _adapter_refusals(
     if facts.get(RUNTIME_ADAPTER_ROUTES_FACT) is False:
         refusals.append(
             "it runs without VLLM_ALLOW_RUNTIME_LORA_UPDATING=True, so it registered no adapter load or unload route "
-            "and every load would answer 404. Set the variable in the server's environment, or set "
-            "rollout_adapter_sync: false."
+            "and every load would answer 404. Set the variable in the server's environment."
         )
     return refusals
 

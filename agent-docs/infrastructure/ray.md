@@ -76,6 +76,10 @@ exit hangs.
     actor raised. The placement error in the [Monitoring](#monitoring) table comes only from the start's own
     `episode_timeout` deadline.
 
+The first episode on each worker opens an HTTP session that the worker closes at shutdown. Ray looks up the
+session factory by name when it serializes `EnvironmentActor`. Keep the factory and the cached property under
+different names so that exporting the class on the training rank leaves the session unopened.
+
 The actor and the offline eval driver (`run_episode` in `halo/environments/rollouts/eval_runner.py`) play one
 episode loop, `play_episode` in `halo/environments/rollouts/episode_loop.py`: reset, the per-turn caps, the step
 context, the truncated close, the effort stamp and the cleanup. Both read replies with
