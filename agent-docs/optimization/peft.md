@@ -381,9 +381,10 @@ does not use a reference model.
 On online and async GRPO, `beta != 0` holds a frozen reference when no adapter wraps the model, as in a full fine-tune
 or an expert-only LoRA run, which builds no `PeftModel`. The script loads the base the same way the policy loads, and
 the trainer passes it to TRL instead of the fp32 copy TRL would build
-([Online GRPO](../training-methods/grpo/online.md#grpo-objective-for-verifiable-rewards)). This is an unparallelized
-replica per rank, and it is refused before it loads if it exceeds half the free GPU memory or 80% of the node's
-available host RAM across its ranks. Add an attention LoRA target (it wraps the model, and the disabled adapter is the
+([Online GRPO](../training-methods/grpo/online.md#grpo-objective-for-verifiable-rewards)). Under plain FSDP2 it is
+sharded over the data-parallel ranks like the policy; elsewhere it is an unparallelized replica per rank. It is refused
+before it loads if its part on each GPU exceeds half the free GPU memory, or if its whole copies across the node's ranks
+exceed 80% of the node's available host RAM. Add an attention LoRA target (it wraps the model, and the disabled adapter is the
 reference) or set `beta: 0` to hold no reference.
 
 ## Weight sync to the rollout server in online RL

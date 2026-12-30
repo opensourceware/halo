@@ -1,13 +1,15 @@
 #!/usr/bin/env python
-"""The EP/TP rule on a dense frozen reference: never parallelized, so it costs a whole replica, reported once. Only
-PP refuses a live reference, since no stage holds the whole model."""
+"""The frozen reference's parallelism rules: a whole replica beside EP, ETP or TP, reported once; FSDP2 shards for the
+on-policy GRPO reference under plain data parallelism; sized before it loads; refused under PP."""
 
 import logging
 import sys
 import types
+from typing import NamedTuple
 from unittest import mock
 
 import pytest
+import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 from trl import SFTTrainer
 
@@ -140,8 +142,8 @@ def test_nothing_is_reported_where_no_replica_is_sharded_away(caplog):
     assert _warnings(caplog) == []
 
 
-class _LoadedReference:
-    """Identity is the assertion."""
+class _LoadedReference(torch.nn.Module):
+    pass
 
 
 def _preference_reference(config, *, precompute=False):
@@ -295,16 +297,23 @@ def test_the_dpo_script_hands_the_loaded_reference_to_the_trainer(tmp_path):
     assert received["ref_model"] is loaded
 
 
-# Sizes of the unsharded reference of a model that fits no GPU, and one that fits any.
-HUGE_REFERENCE_BYTES = 800 * 10**9
+WHOLE_OVER_SHARE_BYTES = 8 * 100 * 10**9
+SHARD_OVER_SHARE_BYTES = 8 * 300 * 10**9
 GPU_FREE_BYTES = 270 * 10**9
-HOST_AVAILABLE_BYTES = 2000 * 10**9
+HOST_AVAILABLE_BYTES = 10_000 * 10**9
+
+
+class _SizedLoad(NamedTuple):
+    reference: torch.nn.Module
+    loads: int
+    fsdp2_wrap: mock.Mock
 
 
 def _sized_on_policy_grpo_reference(config, reference_bytes, *, gpu_free=GPU_FREE_BYTES, host=HOST_AVAILABLE_BYTES):
     loaded = _LoadedReference()
     with (
         mock.patch.object(frozen_models, "load_frozen_reference_model", return_value=loaded) as load,
+        mock.patch.object(frozen_models, "apply_fsdp2_for_dp") as shard,
         mock.patch.object(frozen_models, "estimate_reference_bytes", return_value=reference_bytes),
         mock.patch.object(frozen_models.torch.cuda, "is_available", return_value=gpu_free is not None),
         mock.patch.object(frozen_models, "current_device", return_value=0),
@@ -325,19 +334,63 @@ def _sized_on_policy_grpo_reference(config, reference_bytes, *, gpu_free=GPU_FRE
             )
         finally:
             loaded_calls = load.call_count
-    return result, loaded_calls
+    return _SizedLoad(result, loaded_calls, shard)
 
 
-@pytest.mark.parametrize("axes", [{}, SHARDED["ep"], SHARDED["etp"], SHARDED["tp"]], ids=["fsdp2", "ep", "etp", "tp"])
+@pytest.mark.parametrize("axes", SHARDED.values(), ids=list(SHARDED))
 def test_a_reference_larger_than_the_gpu_share_is_refused_before_it_loads(axes):
-    """A plain FSDP2 run is covered too: the reference is never sharded, whatever shards the policy."""
     config = _config(**axes)
     with pytest.raises(ValueError) as excinfo:
-        _sized_on_policy_grpo_reference(config, HUGE_REFERENCE_BYTES)
+        _sized_on_policy_grpo_reference(config, WHOLE_OVER_SHARE_BYTES)
     message = str(excinfo.value)
     assert "800 GB on every GPU" in message
     assert "beta: 0" in message and "Offline GRPO" in message
     assert ("use_peft" in message) is not config.is_tp_mode
+
+
+def test_the_plain_fsdp2_reference_loads_as_shards_its_whole_copy_could_not_fit():
+    load = _sized_on_policy_grpo_reference(_config(), WHOLE_OVER_SHARE_BYTES)
+    assert isinstance(load.reference, _LoadedReference) and load.loads == 1
+    load.fsdp2_wrap.assert_called_once()
+    (model, dp_size), kwargs = load.fsdp2_wrap.call_args
+    assert model is load.reference and dp_size == 8
+    assert kwargs["reshard_after_forward"] is True and kwargs["dp_replicate_size"] == 1
+    assert not load.reference.training
+
+
+def test_a_plain_fsdp2_reference_whose_shard_is_over_the_gpu_share_is_refused_before_it_loads():
+    with pytest.raises(
+        ValueError, match=r"an FSDP2 shard of the model on every rank.*its 1/8 shard is ~300 GB on every GPU"
+    ) as e:
+        _sized_on_policy_grpo_reference(_config(), SHARD_OVER_SHARE_BYTES)
+    assert "beta: 0" in str(e.value)
+
+
+def test_a_reference_the_policy_shards_around_stays_whole():
+    _sized_on_policy_grpo_reference(_config(ep_size=8), 8 * 10**9).fsdp2_wrap.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("config", "shards"),
+    [
+        (_config(), 8),
+        (make_parallelism_config(world_size=1, gpus_per_node=1), 1),
+        (_config(ep_size=8), 1),
+        (_config(expert_tp_size=2), 1),
+        (_config(tp_size=2), 1),
+        (_config(cp_size=2), 1),
+        (_config(pp_size=2), 1),
+        (make_parallelism_config(world_size=16, gpus_per_node=8, use_hsdp=True), 8),
+    ],
+    ids=["fsdp2", "single-gpu", "ep", "etp", "tp", "cp", "pp", "hsdp"],
+)
+def test_the_reference_shards_over_the_policys_shard_group_under_plain_data_parallelism_only(config, shards):
+    assert frozen_models.resolve_on_policy_reference_shards(config) == shards
+
+
+def test_an_accelerate_launch_keeps_the_reference_whole(monkeypatch):
+    monkeypatch.setenv("ACCELERATE_MIXED_PRECISION", "bf16")
+    assert frozen_models.resolve_on_policy_reference_shards(_config()) == 1
 
 
 def test_a_refused_reference_never_reaches_the_loader():
@@ -345,7 +398,7 @@ def test_a_refused_reference_never_reaches_the_loader():
     with mock.patch.object(frozen_models, "load_frozen_reference_model", return_value=loaded) as load:
         with pytest.raises(ValueError, match="800 GB on every GPU"):
             with (
-                mock.patch.object(frozen_models, "estimate_reference_bytes", return_value=HUGE_REFERENCE_BYTES),
+                mock.patch.object(frozen_models, "estimate_reference_bytes", return_value=WHOLE_OVER_SHARE_BYTES),
                 mock.patch.object(frozen_models.torch.cuda, "is_available", return_value=True),
                 mock.patch.object(frozen_models, "current_device", return_value=0),
                 mock.patch.object(frozen_models.torch.cuda, "mem_get_info", return_value=(GPU_FREE_BYTES,) * 2),
@@ -354,7 +407,7 @@ def test_a_refused_reference_never_reaches_the_loader():
                     types.SimpleNamespace(),
                     ModelArguments(model_name_or_path="org/policy"),
                     types.SimpleNamespace(beta=0.1),
-                    _config(),
+                    _config(**SHARDED["tp"]),
                     None,
                     peft_config=None,
                     reset_sinks=True,
@@ -363,7 +416,7 @@ def test_a_refused_reference_never_reaches_the_loader():
     load.assert_not_called()
 
 
-def _early_reference_check(beta, *, reference_bytes=HUGE_REFERENCE_BYTES):
+def _early_reference_check(beta, *, reference_bytes=SHARD_OVER_SHARE_BYTES):
     with (
         mock.patch.object(frozen_models, "estimate_reference_bytes", return_value=reference_bytes),
         mock.patch.object(frozen_models.torch.cuda, "is_available", return_value=True),
@@ -378,8 +431,9 @@ def _early_reference_check(beta, *, reference_bytes=HUGE_REFERENCE_BYTES):
 
 
 def test_the_reference_refusal_runs_from_the_config_before_the_policy_loads():
-    with pytest.raises(ValueError, match=r"800 GB on every GPU.*before the policy loads"):
+    with pytest.raises(ValueError, match=r"its 1/8 shard is ~300 GB on every GPU.*before the policy loads"):
         _early_reference_check(0.1)
+    _early_reference_check(0.1, reference_bytes=WHOLE_OVER_SHARE_BYTES)
 
 
 def test_the_early_reference_check_leaves_a_run_without_a_reference_alone():
@@ -396,12 +450,12 @@ def test_the_grpo_scripts_check_the_reference_before_loading_the_policy(script):
 def test_a_reference_the_gpus_hold_but_the_node_host_cannot_stage_is_refused():
     """Every rank of a node stages its own copy on the host before the move."""
     with pytest.raises(ValueError, match=r"8 ranks of a node each stage ~100 GB"):
-        _sized_on_policy_grpo_reference(_config(), 100 * 10**9, host=HOST_AVAILABLE_BYTES // 3)
+        _sized_on_policy_grpo_reference(_config(), 100 * 10**9, host=HOST_AVAILABLE_BYTES // 20)
 
 
 def test_a_reference_that_fits_loads_unchanged():
-    result, load_calls = _sized_on_policy_grpo_reference(_config(ep_size=8), 8 * 10**9)
-    assert isinstance(result, _LoadedReference) and load_calls == 1
+    load = _sized_on_policy_grpo_reference(_config(ep_size=8), 8 * 10**9)
+    assert isinstance(load.reference, _LoadedReference) and load.loads == 1
 
 
 @pytest.mark.parametrize(
@@ -412,8 +466,20 @@ def test_a_reference_that_fits_loads_unchanged():
         ({"reference_bytes": 100, "free_device_bytes": None, "available_host_bytes": 10**6}, True),
         ({"reference_bytes": 100, "free_device_bytes": None, "available_host_bytes": 900}, False),
         ({"reference_bytes": 100, "free_device_bytes": None, "available_host_bytes": None}, True),
+        ({"reference_bytes": 400, "free_device_bytes": 200, "available_host_bytes": 10**6, "shards": 4}, True),
+        ({"reference_bytes": 401, "free_device_bytes": 200, "available_host_bytes": 10**6, "shards": 4}, False),
+        ({"reference_bytes": 400, "free_device_bytes": None, "available_host_bytes": 3600, "shards": 4}, False),
     ],
-    ids=["device-at-limit", "device-over", "device-unreadable", "host-over", "nothing-readable"],
+    ids=[
+        "device-at-limit",
+        "device-over",
+        "device-unreadable",
+        "host-over",
+        "nothing-readable",
+        "shard-at-limit",
+        "shard-over",
+        "host-stages-whole-copies",
+    ],
 )
 def test_the_misfit_boundaries(kwargs, fits):
     misfit = frozen_models.resolve_reference_misfit(**kwargs, ranks_per_node=8)

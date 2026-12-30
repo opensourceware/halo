@@ -1820,6 +1820,10 @@ MANIFEST: dict[str, TestSpec] = {
     "trainers/grpo/test_online_packed_microbatches.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=900
     ),
+    # The KL reference under plain FSDP2 loads sharded and scores bitwise as a whole copy does.
+    "trainers/grpo/test_sharded_kl_reference.py": TestSpec(
+        nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=600
+    ),
     # Online GRPO rank balance: the deal over NCCL evens the ranks' tokens and the dealt window trains as the undealt
     # one does.
     "trainers/grpo/test_online_rank_balance.py": TestSpec(

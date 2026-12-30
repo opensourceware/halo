@@ -95,9 +95,10 @@ rejected at config time: `ep4` on 4 trainer GPUs passes, but on 8 it does not
 - With `beta > 0` and no PEFT, the script loads a frozen reference model. It loads the reference the same way as the
   policy (run dtype, `model_revision`, attention, `reset_sinks`), from `model_name_or_path` and never from a resume
   checkpoint, and passes it to TRL in place of TRL's fp32 copy
-  ([Online GRPO](../grpo/online.md#grpo-objective-for-verifiable-rewards)). Every rank holds an unsharded dense
-  replica, which is refused before it loads if it exceeds half the free GPU memory or 80% of the node's available
-  host RAM across its ranks ([sizing](../grpo/online.md#grpo-objective-for-verifiable-rewards)). To avoid holding a
+  ([Online GRPO](../grpo/online.md#grpo-objective-for-verifiable-rewards)). Under plain FSDP2 it is sharded over
+  the data-parallel ranks like the policy; elsewhere every rank holds an unsharded dense replica. It is refused before
+  it loads if its part on each GPU exceeds half the free GPU memory, or if its whole copies across the node's ranks
+  exceed 80% of the node's available host RAM ([sizing](../grpo/online.md#grpo-objective-for-verifiable-rewards)). To avoid holding a
   reference, use `beta: 0`, or `use_peft: true` with an attention target off TP (which refuses adapters).
 
 ## Weight synchronization

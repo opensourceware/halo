@@ -1,5 +1,5 @@
-"""The frozen teacher / reference models a run holds beside its policy: never sharded, but loaded to
-match the policy in everything that changes a logprob, and the parallelism rules on holding one."""
+"""The frozen teacher / reference models a run holds beside its policy, loaded to match the policy in everything that
+changes a logprob, and the parallelism rules on holding one."""
 
 from __future__ import annotations
 
@@ -12,8 +12,10 @@ import torch
 from accelerate.utils import is_peft_model
 from transformers import AutoModelForImageTextToText, PreTrainedModel
 
+from halo.distributed.fsdp import apply_fsdp2_for_dp
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
+from halo.env import is_accelerate_launch
 from halo.hardware import available_host_ram_bytes, current_device
 from halo.log import warn_once
 from halo.model_loading.dtype import cast_parameters_to_run_dtype, resolve_training_dtype
@@ -69,9 +71,8 @@ ON_POLICY_GRPO_REFERENCE_ALTERNATIVES = ReferenceAlternatives(
     peft="use_peft: true with an attention target scores the reference as the policy with its adapter disabled.",
 )
 
-# The share of the device memory free beside the loaded policy, and of the node's available host RAM, a whole frozen
-# reference may take: the optimizer, gradients and activations still have to fit beside it, and every rank stages its
-# copy on the host first.
+# Shares of the GPU memory free beside the loaded policy and of the node's available host RAM a frozen reference may
+# take: the optimizer, gradients and activations still have to fit beside it.
 _REFERENCE_DEVICE_FRACTION = 0.5
 _REFERENCE_HOST_FRACTION = 0.8
 
@@ -112,6 +113,15 @@ def estimate_reference_bytes(model_config: ModelArguments, training_config) -> i
     )
 
 
+def resolve_on_policy_reference_shards(parallelism_config: ParallelismConfig) -> int:
+    """How many ways the on-policy GRPO reference is FSDP2-sharded: the policy's ``dp_shard_size`` under torchrun's
+    plain data parallelism, else 1."""
+    config = parallelism_config
+    if is_accelerate_launch() or config.has_ep_group or config.is_tp_mode or config.is_cp_mode or config.is_pp_mode:
+        return 1
+    return config.dp_shard_size
+
+
 def resolve_reference_misfit(
     reference_bytes: int,
     *,
@@ -119,13 +129,17 @@ def resolve_reference_misfit(
     available_host_bytes: int | None,
     ranks_per_node: int,
     policy_loaded: bool = True,
+    shards: int = 1,
 ) -> str | None:
-    """Why a whole frozen reference per rank does not fit, or ``None`` where it does. A side that is ``None`` could not
-    be read and is skipped; ``policy_loaded`` says whether the free device bytes already exclude the policy."""
+    """Why a frozen reference does not fit, or ``None`` where it does: its 1/``shards`` part on each GPU, its whole copy
+    per rank on the host. A side that is ``None`` could not be read and is skipped; ``policy_loaded`` says whether the
+    free device bytes already exclude the policy."""
     gb = 1e9
-    if free_device_bytes is not None and reference_bytes > _REFERENCE_DEVICE_FRACTION * free_device_bytes:
+    device_bytes = -(-reference_bytes // shards)
+    if free_device_bytes is not None and device_bytes > _REFERENCE_DEVICE_FRACTION * free_device_bytes:
+        held = "it is" if shards == 1 else f"its 1/{shards} shard is"
         return (
-            f"it is ~{reference_bytes / gb:.0f} GB on every GPU, over {_REFERENCE_DEVICE_FRACTION:.0%} of the "
+            f"{held} ~{device_bytes / gb:.0f} GB on every GPU, over {_REFERENCE_DEVICE_FRACTION:.0%} of the "
             f"~{free_device_bytes / gb:.0f} GB free"
             f"{' beside the loaded policy' if policy_loaded else ' before the policy loads'}"
         )
@@ -146,10 +160,11 @@ def reject_unfit_reference(
     avoid: ReferenceAlternatives,
     *,
     policy_loaded: bool = True,
+    shards: int = 1,
 ) -> None:
-    """COLLECTIVE. Refuse, before it loads, a frozen reference too large to hold whole on every rank: it is never
-    sharded, so it costs the full model per GPU and per host slot at any parallelism. Before the policy loads the free
-    device bytes only overstate those after it, so that call refuses nothing the later one would admit."""
+    """COLLECTIVE. Raise ``ValueError`` on every rank, before it loads, where :func:`resolve_reference_misfit` finds the
+    frozen reference too large on any rank. Before the policy loads the free device bytes only overstate those after it,
+    so that call refuses nothing the later one would admit."""
     what = "Sizing the frozen reference"
     guard = DeferredRankFailure(what, ValueError)
     reference_bytes = guard.run(lambda: estimate_reference_bytes(model_config, training_config))
@@ -161,10 +176,12 @@ def reject_unfit_reference(
             available_host_bytes=available_host_ram_bytes(),
             ranks_per_node=get_local_world_size(),
             policy_loaded=policy_loaded,
+            shards=shards,
         )
         if misfit is not None:
+            held = "a whole, unsharded copy of the model" if shards == 1 else "an FSDP2 shard of the model"
             reason = (
-                f"beta != 0 holds a frozen KL reference as a whole, unsharded copy of the model on every rank "
+                f"beta != 0 holds a frozen KL reference as {held} on every rank "
                 f"(expert_parallel_size={parallelism_config.ep_size}, tensor_parallel_size="
                 f"{parallelism_config.tp_size}, data_parallel_size={parallelism_config.data_parallel_size}), and "
                 f"{misfit}. {avoid.under(parallelism_config)} Offline GRPO precomputes the reference once instead."
@@ -298,6 +315,7 @@ def reject_unfit_on_policy_reference(
         parallelism_config,
         ON_POLICY_GRPO_REFERENCE_ALTERNATIVES,
         policy_loaded=False,
+        shards=resolve_on_policy_reference_shards(parallelism_config),
     )
 
 
@@ -312,14 +330,17 @@ def load_reference_model_for_on_policy_grpo(
     reset_sinks: bool,
     attn_default: str | None,
 ) -> PreTrainedModel | None:
-    """The frozen KL reference of an on-policy GRPO run, or ``None`` where TRL holds none. It replaces the one TRL
-    would build (fp32, hub main, default attention, no buffer repair), so ``reset_sinks`` and ``attn_default`` must be
-    the policy's."""
+    """COLLECTIVE. The frozen KL reference of an on-policy GRPO run, or ``None`` where TRL holds none, FSDP2-sharded
+    as :func:`resolve_on_policy_reference_shards` says. It replaces the one TRL would build (fp32, hub main, default
+    attention, no buffer repair), so ``reset_sinks`` and ``attn_default`` must be the policy's."""
     if not on_policy_grpo_holds_reference(training_config.beta, peft_config):
         return None
-    reject_unfit_reference(model_config, training_config, parallelism_config, ON_POLICY_GRPO_REFERENCE_ALTERNATIVES)
+    shards = resolve_on_policy_reference_shards(parallelism_config)
+    reject_unfit_reference(
+        model_config, training_config, parallelism_config, ON_POLICY_GRPO_REFERENCE_ALTERNATIVES, shards=shards
+    )
     warn_unparallelized_reference(parallelism_config, ON_POLICY_GRPO_REFERENCE_ALTERNATIVES)
-    return load_frozen_reference_model(
+    model_ref = load_frozen_reference_model(
         args,
         model_config,
         training_config,
@@ -329,6 +350,19 @@ def load_reference_model_for_on_policy_grpo(
         reset_sinks=reset_sinks,
         attn_default=attn_default,
     )
+    if shards > 1:
+        model_ref.eval()
+        # Before the wrap, which splits shard groups by the dtypes of trainable parameters only.
+        model_ref.requires_grad_(False)
+        apply_fsdp2_for_dp(
+            model_ref,
+            parallelism_config.stage_world_size,
+            compute_dtype=resolve_training_dtype(training_config),
+            fp32_reduce=False,
+            reshard_after_forward=True,  # No backward frees what a forward gathers.
+            dp_replicate_size=parallelism_config.dp_replicate_size,
+        )
+    return model_ref
 
 
 def load_reference_model_for_preference(

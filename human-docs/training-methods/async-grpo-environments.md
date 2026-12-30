@@ -136,8 +136,8 @@ Build it with `make build-vllm-inkling2`. Use the commands for your model in pla
 - **Sampling** is controlled by the `rollout_*` fields. TRL's `top_p`, `top_k`, `min_p`,
   `repetition_penalty`, and `generation_kwargs` do not reach the sampler here, and setting one raises at
   startup.
-- **`beta`** above 0 on a full fine-tune or native expert-only LoRA loads a frozen reference, a full unsharded copy on
-  every rank, under plain FSDP2 as under EP, ETP or TP. A PEFT policy uses its own weights with the adapter disabled as
+- **`beta`** above 0 on a full fine-tune or native expert-only LoRA loads a frozen reference. Under plain FSDP2 it is
+  split across the GPUs like the policy; under EP, ETP or TP every rank holds a full copy. A PEFT policy uses its own weights with the adapter disabled as
   reference.
 
 - **`use_maxrl`** weights rare successes up, as in [Online GRPO](online-grpo.md#run). Here it also refuses
